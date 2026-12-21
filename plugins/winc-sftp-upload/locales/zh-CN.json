@@ -1,0 +1,6 @@
+{
+  "plugin.name": "SFTP 上传",
+  "plugin.description": "按项目 .vscode/sftp.json，把当前文件上传到服务器。",
+  "command.uploadFile": "SFTP：上传当前文件",
+  "menu.uploadFile": "SFTP：上传此文件"
+}

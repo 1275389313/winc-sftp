@@ -1,0 +1,6 @@
+{
+  "plugin.name": "SFTP Upload",
+  "plugin.description": "Upload the current file with the project's .vscode/sftp.json.",
+  "command.uploadFile": "SFTP: Upload Current File",
+  "menu.uploadFile": "SFTP: Upload This File"
+}

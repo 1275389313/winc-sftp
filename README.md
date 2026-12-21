@@ -1,1 +1,27 @@
 # winc-sftp
+
+Winc 第一期 SFTP 右键上传插件。插件目录是 [`plugins/winc-sftp-upload`](plugins/winc-sftp-upload)。
+
+## 安装插件
+
+1. 安装 PuTTY，确保本机有 `pscp.exe`。若不在 PATH 中，脚本会查找 `C:\Program Files\PuTTY\pscp.exe`。
+2. 打开 Winc「设置 → 插件 → 添加插件」。
+3. 开发时选择「加载开发插件」，指向 `plugins/winc-sftp-upload`。也可以选择该插件目录，或用 `winc plugin pack plugins/winc-sftp-upload` 打成 ZIP 再安装。
+4. 启用插件，批准启动 `powershell`、`pscp`、`psftp`。
+
+## 怎么用
+
+项目里放好 `.vscode/sftp.json` 后，在编辑区或文件树对一个文件右键，选择「SFTP：上传此文件」。
+
+配置至少需要 `host`、`username`、`password`、`remotePath`。`port` 缺省 22。有 `context` 时，相对路径相对该子目录计算。远程落点是 `remotePath` 加上这段相对路径。
+
+更完整的说明见插件内的 [README](plugins/winc-sftp-upload/README.md)。
+
+## 本地检查
+
+不连接真实服务器：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-WincSftp.ps1
+winc plugin check .\plugins\winc-sftp-upload
+```
