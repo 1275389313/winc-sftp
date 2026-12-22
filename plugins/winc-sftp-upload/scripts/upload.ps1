@@ -70,6 +70,10 @@ try {
         }
     }
 
+    if (-not $ResolveOnly) {
+        Enable-WincSftpLiveLog
+    }
+
     if ($ResolveOnly) {
         if ($Folder) {
             $target = Resolve-WincSftpFolderTarget -ProjectRoot $ProjectRoot -FolderPath $FilePath

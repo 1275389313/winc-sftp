@@ -13,6 +13,8 @@ try {
 
 $script:WincSftpProcessHandler = $null
 $script:WincSftpUploadTimeoutSeconds = 180
+$script:WincSftpLiveLog = $false
+$script:WincSftpLiveCapture = $null
 
 function Get-WincSftpText {
     param([string]$Path)
@@ -334,6 +336,98 @@ function Protect-WincSftpText {
     return $Text.Replace($Password, '***')
 }
 
+function Enable-WincSftpLiveLog {
+    $script:WincSftpLiveLog = $true
+}
+
+function Write-WincSftpLiveLine {
+    param(
+        [string]$Message,
+        [string]$Password = ''
+    )
+    if (-not $script:WincSftpLiveLog) { return }
+    $text = Protect-WincSftpText -Text $Message -Password $Password
+    if ([string]::IsNullOrWhiteSpace($text)) { return }
+    if ($null -ne $script:WincSftpLiveCapture) {
+        [void]$script:WincSftpLiveCapture.Add($text)
+    }
+    # 过程行写到标准错误并立刻刷新。Winc 0.3.978 的后台记录只在运行途中写入以换行结束的行；
+    # 成功通知只取标准输出，因此这里不写标准输出。
+    try { [Console]::Error.WriteLine($text) } catch { }
+    try { [Console]::Error.Flush() } catch { }
+}
+
+function New-WincSftpPscpProgressState {
+    return @{
+        Pending     = ''
+        LastLine    = ''
+        LastPercent = ''
+    }
+}
+
+function Test-WincSftpPscpStatsLine {
+    param([string]$Line)
+    if ([string]::IsNullOrWhiteSpace($Line)) { return $false }
+    return ($Line -match '\|') -and ($Line -match '(\d+)\s*%\s*$')
+}
+
+function Add-WincSftpPscpProgressChunk {
+    param(
+        [hashtable]$State,
+        [string]$Chunk,
+        [switch]$Flush
+    )
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ($null -eq $State) { return @() }
+    if ($null -eq $Chunk) { $Chunk = '' }
+    $State.Pending = [string]$State.Pending + $Chunk
+
+    while ($true) {
+        $pending = [string]$State.Pending
+        $cr = $pending.IndexOf([char]13)
+        $lf = $pending.IndexOf([char]10)
+        if ($cr -lt 0 -and $lf -lt 0) { break }
+        if ($lf -ge 0 -and ($cr -lt 0 -or $lf -lt $cr)) {
+            $piece = $pending.Substring(0, $lf)
+            $State.Pending = $pending.Substring($lf + 1)
+        } else {
+            $piece = $pending.Substring(0, $cr)
+            $rest = $pending.Substring($cr + 1)
+            if ($rest.StartsWith([string][char]10)) {
+                $rest = $rest.Substring(1)
+            }
+            $State.Pending = $rest
+        }
+        $piece = $piece.Trim()
+        if ([string]::IsNullOrWhiteSpace($piece)) { continue }
+        if (-not (Test-WincSftpPscpStatsLine $piece)) { continue }
+        $percent = ''
+        if ($piece -match '(\d+)\s*%\s*$') {
+            $percent = $Matches[1]
+        }
+        if ($piece -eq [string]$State.LastLine) { continue }
+        if ($percent -ne '' -and $percent -eq [string]$State.LastPercent) { continue }
+        $State.LastLine = $piece
+        $State.LastPercent = $percent
+        [void]$lines.Add($piece)
+    }
+
+    if ($Flush) {
+        $tail = ([string]$State.Pending).Trim()
+        $State.Pending = ''
+        if ((Test-WincSftpPscpStatsLine $tail) -and ($tail -ne [string]$State.LastLine)) {
+            $State.LastLine = $tail
+            if ($tail -match '(\d+)\s*%\s*$') {
+                $State.LastPercent = $Matches[1]
+            }
+            [void]$lines.Add($tail)
+        }
+    }
+
+    return $lines.ToArray()
+}
+
 function New-WincSftpPasswordFile {
     param([string]$Password)
 
@@ -385,6 +479,55 @@ function ConvertTo-WincSftpWindowsArgument {
     return '"' + $escaped + '"'
 }
 
+function New-WincSftpProcessPipe {
+    param(
+        [System.IO.Stream]$Stream,
+        [System.Text.Encoding]$Encoding
+    )
+    return @{
+        Stream  = $Stream
+        Buffer  = New-Object byte[] 4096
+        Task    = $null
+        Eof     = $false
+        Decoder = $Encoding.GetDecoder()
+        Chars   = New-Object char[] 8192
+        Raw     = New-Object System.IO.MemoryStream
+    }
+}
+
+function Read-WincSftpProcessPipe {
+    param($Pipe)
+
+    if ($Pipe.Eof) { return $null }
+    if ($null -eq $Pipe.Task) {
+        $Pipe.Task = $Pipe.Stream.ReadAsync($Pipe.Buffer, 0, $Pipe.Buffer.Length)
+    }
+    if (-not $Pipe.Task.Wait(20)) {
+        return $null
+    }
+    $count = [int]$Pipe.Task.Result
+    $Pipe.Task = $null
+    if ($count -le 0) {
+        $Pipe.Eof = $true
+        $flushed = $Pipe.Decoder.GetChars([byte[]]@(), 0, 0, $Pipe.Chars, 0, $true)
+        if ($flushed -le 0) { return '' }
+        return (New-Object string ($Pipe.Chars, 0, $flushed))
+    }
+    $Pipe.Raw.Write($Pipe.Buffer, 0, $count)
+    $decoded = $Pipe.Decoder.GetChars($Pipe.Buffer, 0, $count, $Pipe.Chars, 0, $false)
+    if ($decoded -le 0) { return '' }
+    return (New-Object string ($Pipe.Chars, 0, $decoded))
+}
+
+function Get-WincSftpProcessPipeText {
+    param(
+        $Pipe,
+        [System.Text.Encoding]$Encoding
+    )
+    if ($null -eq $Pipe -or $Pipe.Raw.Length -le 0) { return '' }
+    return $Encoding.GetString($Pipe.Raw.ToArray())
+}
+
 function Invoke-WincSftpProcess {
     param(
         [string]$FilePath,
@@ -406,6 +549,7 @@ function Invoke-WincSftpProcess {
     $quoted = foreach ($arg in $ArgumentList) {
         ConvertTo-WincSftpWindowsArgument $arg
     }
+    $encoding = [System.Text.Encoding]::Default
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = $FilePath
     $start.Arguments = ($quoted -join ' ')
@@ -421,18 +565,68 @@ function Invoke-WincSftpProcess {
         $process.StandardInput.Write($StandardInput)
         $process.StandardInput.Close()
     }
-    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
-    $stderrTask = $process.StandardError.ReadToEndAsync()
-    if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-        try { $process.Kill() } catch { }
-        try { $process.WaitForExit() } catch { }
+
+    $stdoutPipe = New-WincSftpProcessPipe -Stream $process.StandardOutput.BaseStream -Encoding $encoding
+    $stderrPipe = New-WincSftpProcessPipe -Stream $process.StandardError.BaseStream -Encoding $encoding
+    $stdoutProgress = New-WincSftpPscpProgressState
+    $stderrProgress = New-WincSftpPscpProgressState
+    $deadline = [datetime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $timedOut = $false
+
+    while ($true) {
+        $got = $false
+        $stdoutChunk = Read-WincSftpProcessPipe $stdoutPipe
+        if ($null -ne $stdoutChunk) {
+            $got = $true
+            if ($script:WincSftpLiveLog -and $stdoutChunk.Length -gt 0) {
+                foreach ($stat in @(Add-WincSftpPscpProgressChunk -State $stdoutProgress -Chunk $stdoutChunk)) {
+                    Write-WincSftpLiveLine -Message ('上传进度：' + (Protect-WincSftpText -Text $stat -Password $Password)) -Password $Password
+                }
+            }
+        }
+        $stderrChunk = Read-WincSftpProcessPipe $stderrPipe
+        if ($null -ne $stderrChunk) {
+            $got = $true
+            if ($script:WincSftpLiveLog -and $stderrChunk.Length -gt 0) {
+                foreach ($stat in @(Add-WincSftpPscpProgressChunk -State $stderrProgress -Chunk $stderrChunk)) {
+                    Write-WincSftpLiveLine -Message ('上传进度：' + (Protect-WincSftpText -Text $stat -Password $Password)) -Password $Password
+                }
+            }
+        }
+
+        if ($process.HasExited -and $stdoutPipe.Eof -and $stderrPipe.Eof) {
+            break
+        }
+        if (-not $timedOut -and -not $process.HasExited -and [datetime]::UtcNow -ge $deadline) {
+            try { $process.Kill() } catch { }
+            $timedOut = $true
+        }
+        if (-not $got) {
+            Start-Sleep -Milliseconds 20
+        }
+    }
+
+    if ($script:WincSftpLiveLog) {
+        foreach ($stat in @(Add-WincSftpPscpProgressChunk -State $stdoutProgress -Chunk '' -Flush)) {
+            Write-WincSftpLiveLine -Message ('上传进度：' + (Protect-WincSftpText -Text $stat -Password $Password)) -Password $Password
+        }
+        foreach ($stat in @(Add-WincSftpPscpProgressChunk -State $stderrProgress -Chunk '' -Flush)) {
+            Write-WincSftpLiveLine -Message ('上传进度：' + (Protect-WincSftpText -Text $stat -Password $Password)) -Password $Password
+        }
+    }
+
+    if ($timedOut) {
         throw '连接服务器超时。'
     }
-    $stdout = $stdoutTask.Result
-    $stderr = $stderrTask.Result
+
+    try { [void]$process.WaitForExit(1000) } catch { }
+    $stdout = Get-WincSftpProcessPipeText -Pipe $stdoutPipe -Encoding $encoding
+    $stderr = Get-WincSftpProcessPipeText -Pipe $stderrPipe -Encoding $encoding
     $combined = (($stdout, $stderr) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join [Environment]::NewLine
+    $exitCode = 1
+    try { $exitCode = $process.ExitCode } catch { $exitCode = 1 }
     return [pscustomobject]@{
-        ExitCode = $process.ExitCode
+        ExitCode = $exitCode
         Output   = (Protect-WincSftpText -Text $combined -Password $Password)
     }
 }
@@ -586,6 +780,8 @@ function Invoke-WincSftpUpload {
     if ([string]::IsNullOrWhiteSpace($PscpPath) -or -not (Test-Path -LiteralPath $PscpPath -PathType Leaf)) {
         throw '找不到 pscp.exe。请安装 PuTTY，或确认存在 C:\Program Files\PuTTY\pscp.exe。'
     }
+
+    Write-WincSftpLiveLine -Message ('开始上传：' + $target.Relative) -Password $target.Config.Password
 
     $passwordFile = $null
     try {
@@ -950,13 +1146,21 @@ function Invoke-WincSftpFolderUpload {
         }
     }
 
+    $fileTotal = @($entries.Files).Count
+    $folderLabel = $folder.Relative
+    if ([string]::IsNullOrWhiteSpace($folderLabel)) {
+        $folderLabel = '.'
+    }
+    Write-WincSftpLiveLine -Message ('开始上传文件夹：' + $folderLabel + '（' + $fileTotal + ' 个文件）') -Password $folder.Config.Password
+
     $uploaded = 0
     foreach ($file in @($entries.Files)) {
+        $relative = Get-WincSftpRelativeUnixPath -FilePath $file -BaseDir $folder.LocalBase -AllowSame
         try {
             $null = Invoke-WincSftpUpload -ProjectRoot $ProjectRoot -FilePath $file -PscpPath $PscpPath -PsftpPath $PsftpPath
             $uploaded++
+            Write-WincSftpLiveLine -Message ('已完成 ' + $uploaded + '/' + $fileTotal + '：' + $relative) -Password $folder.Config.Password
         } catch {
-            $relative = Get-WincSftpRelativeUnixPath -FilePath $file -BaseDir $folder.LocalBase -AllowSame
             $reason = $_.Exception.Message
             if ([string]::IsNullOrWhiteSpace($reason)) {
                 $reason = '上传失败。'
@@ -966,6 +1170,7 @@ function Invoke-WincSftpFolderUpload {
     }
 
     if ($emptyDirs.Count -gt 0) {
+        Write-WincSftpLiveLine -Message ('正在创建空目录（' + $emptyDirs.Count + ' 个）') -Password $folder.Config.Password
         if ([string]::IsNullOrWhiteSpace($PsftpPath)) {
             $PsftpPath = Find-WincSftpPsftp -PscpPath $PscpPath
         }
@@ -1001,6 +1206,7 @@ function Invoke-WincSftpFolderUpload {
                 }
                 throw $mkdir.Output
             }
+            Write-WincSftpLiveLine -Message ('已创建空目录（' + $emptyDirs.Count + ' 个）') -Password $folder.Config.Password
         } finally {
             Remove-WincSftpPasswordFile -Path $passwordFile
         }

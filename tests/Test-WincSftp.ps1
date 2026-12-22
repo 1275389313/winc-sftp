@@ -694,7 +694,7 @@ The server's host key does not match the one PuTTY has cached for this server
 
     $manifestPath = Join-Path $root 'plugins\winc-sftp-upload\plugin.json'
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    Assert-Equal '0.1.7' $manifest.version 'plugin version is 0.1.7'
+    Assert-Equal '0.1.8' $manifest.version 'plugin version is 0.1.8'
     $folderCommand = @($manifest.contributes.commands | Where-Object { $_.id -eq 'upload-folder' })
     $saveCommand = @($manifest.contributes.commands | Where-Object { $_.id -eq 'upload-on-save' })
     Assert-Equal 1 $folderCommand.Count 'plugin declares folder upload command'
@@ -837,6 +837,143 @@ The server's host key does not match the one PuTTY has cached for this server
     $projectRemoteText = ($script:uploadedRemotes -join "`n")
     Assert-True -Condition ($projectRemoteText -notlike '*sftp.json*') 'folder upload skips sftp.json so password is not sent'
     Assert-True -Condition ($projectRemoteText -like '*:/var/www/site/readme.txt*') 'project folder upload maps root file to remotePath'
+
+    $parser = New-WincSftpPscpProgressState
+    $cr = [string][char]13
+    $firstStats = Add-WincSftpPscpProgressChunk -State $parser -Chunk ($cr + 'a.txt               | 1 kB |   0.1 kB/s | ETA: 00:00:02 |  10%' + $cr)
+    Assert-Equal 1 @($firstStats).Count 'pscp carriage-return stats become one complete line'
+    Assert-True -Condition ((@($firstStats)[0]) -like '*10%*') 'pscp progress line keeps percent'
+    $samePercent = Add-WincSftpPscpProgressChunk -State $parser -Chunk ($cr + 'a.txt               | 2 kB |   0.2 kB/s | ETA: 00:00:02 |  10%' + $cr)
+    Assert-Equal 0 @($samePercent).Count 'pscp progress skips unchanged percent'
+    $halfStats = Add-WincSftpPscpProgressChunk -State $parser -Chunk ('a.txt               | 5 kB |   0.5 kB/s | ETA: 00:00:01 |  50%' + $cr)
+    Assert-Equal 1 @($halfStats).Count 'pscp progress emits a later percent'
+    $pendingOnly = Add-WincSftpPscpProgressChunk -State $parser -Chunk 'a.txt               | 10 kB |   1.0 kB/s | ETA: 00:00:00 | 100%'
+    Assert-Equal 0 @($pendingOnly).Count 'pscp progress waits for a line ending'
+    $flushedStats = Add-WincSftpPscpProgressChunk -State $parser -Chunk '' -Flush
+    Assert-Equal 1 @($flushedStats).Count 'pscp progress flushes the last unterminated stats line'
+    Assert-True -Condition ((@($flushedStats)[0]) -like '*100%*') 'flushed pscp progress keeps 100 percent'
+
+    $script:WincSftpLiveCapture = New-Object System.Collections.Generic.List[string]
+    $script:WincSftpLiveLog = $true
+    $script:pscpCalls = 0
+    $script:WincSftpProcessHandler = {
+        param($FilePath, $ArgumentList, $Password, $TimeoutSeconds, $StandardInput)
+        if ($Password -and ($ArgumentList -join ' ') -like "*$Password*") {
+            throw 'password leaked into command line'
+        }
+        $script:pscpCalls++
+        return [pscustomobject]@{ ExitCode = 0; Output = 'upload ok' }
+    }
+    $liveFile = Invoke-WincSftpUpload -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\a.txt') -PscpPath $fakePscp -PsftpPath $fakePscp
+    Assert-True -Condition $liveFile.Ok 'live single-file upload still succeeds'
+    $liveFileText = ($script:WincSftpLiveCapture -join "`n")
+    Assert-True -Condition ($liveFileText -like '*开始上传：src/a.txt*') 'live single-file upload writes a start line'
+    Assert-True -Condition ($liveFileText -notlike "*$secret*") 'live single-file lines hide password'
+
+    $script:WincSftpLiveCapture.Clear()
+    $script:pscpCalls = 0
+    $script:mkdirCalls = 0
+    $liveFolder = Invoke-WincSftpFolderUpload -ProjectRoot $folderProject -FolderPath (Join-Path $folderProject 'src') -PscpPath $fakePscp -PsftpPath $fakePscp
+    Assert-True -Condition $liveFolder.Ok 'live folder upload still succeeds'
+    $liveFolderText = ($script:WincSftpLiveCapture -join "`n")
+    Assert-True -Condition ($liveFolderText -like '*开始上传文件夹：src（2 个文件）*') 'live folder upload writes the file total'
+    Assert-True -Condition ($liveFolderText -like '*已完成 1/2：*') 'live folder upload writes the first completed count'
+    Assert-True -Condition ($liveFolderText -like '*已完成 2/2：*') 'live folder upload writes the finished count'
+    Assert-True -Condition ($liveFolderText -like '*已创建空目录（1 个）*') 'live folder upload reports empty directories'
+    Assert-True -Condition ($liveFolderText -notlike "*$secret*") 'live folder lines hide password'
+
+    Write-TestConfig $folderProject @"
+{
+  "host": "example.test",
+  "username": "demo",
+  "password": "$secret",
+  "remotePath": "/var/www/site",
+  "uploadOnSave": true
+}
+"@
+    $script:WincSftpLiveCapture.Clear()
+    $script:pscpCalls = 0
+    $liveSave = Invoke-WincSftpUploadOnSave -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\a.txt') -PscpPath $fakePscp -PsftpPath $fakePscp
+    Assert-True -Condition ($liveSave.Ok -and -not $liveSave.Skipped) 'live uploadOnSave true still uploads'
+    $liveSaveText = ($script:WincSftpLiveCapture -join "`n")
+    Assert-True -Condition ($liveSaveText -like '*开始上传：src/a.txt*') 'live uploadOnSave writes a start line'
+    Assert-True -Condition ($liveSaveText -notlike "*$secret*") 'live uploadOnSave lines hide password'
+
+    Write-TestConfig $folderProject @"
+{
+  "host": "example.test",
+  "username": "demo",
+  "password": "$secret",
+  "remotePath": "/var/www/site",
+  "uploadOnSave": false
+}
+"@
+    $script:WincSftpLiveCapture.Clear()
+    $script:pscpCalls = 0
+    $quietSave = Invoke-WincSftpUploadOnSave -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\a.txt') -PscpPath $fakePscp
+    Assert-True -Condition $quietSave.Skipped 'live flag does not upload when uploadOnSave is false'
+    Assert-Equal 0 $script:pscpCalls 'uploadOnSave false still does not call pscp'
+    Assert-Equal 0 $script:WincSftpLiveCapture.Count 'uploadOnSave false writes no live lines'
+
+    $script:WincSftpLiveLog = $false
+    $script:WincSftpLiveCapture = $null
+
+    $fileCommand = @($manifest.contributes.commands | Where-Object { $_.id -eq 'upload-file' })
+    Assert-Equal 'background' $fileCommand[0].in 'file upload stays a background command'
+    Assert-Equal 'notify' $fileCommand[0].output 'file upload still notifies after it ends'
+    Assert-Equal 'background' $folderCommand[0].in 'folder upload stays a background command'
+    Assert-Equal 'notify' $folderCommand[0].output 'folder upload still notifies after it ends'
+
+    $pythonLive = Get-Command 'python3' -ErrorAction SilentlyContinue
+    if (-not $pythonLive) { $pythonLive = Get-Command 'python' -ErrorAction SilentlyContinue }
+    Assert-True -Condition ($null -ne $pythonLive) 'python is available for pscp progress mock'
+    if ($pythonLive) {
+        $mockProgress = Join-Path $root 'tests\mock_pscp_progress.py'
+        $childScript = Join-Path ([System.IO.Path]::GetTempPath()) ('winc-sftp-live-' + [guid]::NewGuid().ToString('N') + '.ps1')
+        $stderrLive = Join-Path ([System.IO.Path]::GetTempPath()) ('winc-sftp-live-err-' + [guid]::NewGuid().ToString('N') + '.txt')
+        $stdoutLive = Join-Path ([System.IO.Path]::GetTempPath()) ('winc-sftp-live-out-' + [guid]::NewGuid().ToString('N') + '.txt')
+        $childBody = @"
+`$ErrorActionPreference = 'Stop'
+. '$lib'
+Enable-WincSftpLiveLog
+`$result = Invoke-WincSftpProcess -FilePath '$($pythonLive.Source)' -ArgumentList @('$mockProgress', '$secret') -Password '$secret' -TimeoutSeconds 20
+if (`$result.ExitCode -ne 0) { exit `$result.ExitCode }
+if (`$result.Output -like '*$secret*') { exit 3 }
+Write-Output 'stream-ok'
+"@
+        $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+        [System.IO.File]::WriteAllText($childScript, $childBody, $utf8NoBom)
+        $liveProc = Start-Process -FilePath 'powershell' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $childScript) -PassThru -RedirectStandardOutput $stdoutLive -RedirectStandardError $stderrLive -NoNewWindow
+        $sawMid = $false
+        $deadline = [datetime]::UtcNow.AddSeconds(8)
+        while ([datetime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 50
+            $errNow = ''
+            if (Test-Path -LiteralPath $stderrLive) {
+                $errNow = [System.IO.File]::ReadAllText($stderrLive)
+            }
+            if ($errNow -like '*上传进度：*10%*' -and -not $liveProc.HasExited) {
+                $sawMid = $true
+                break
+            }
+            if ($liveProc.HasExited) { break }
+        }
+        if (-not $liveProc.HasExited) {
+            [void]$liveProc.WaitForExit(15000)
+        }
+        $errFinal = ''
+        $outFinal = ''
+        if (Test-Path -LiteralPath $stderrLive) { $errFinal = [System.IO.File]::ReadAllText($stderrLive) }
+        if (Test-Path -LiteralPath $stdoutLive) { $outFinal = [System.IO.File]::ReadAllText($stdoutLive) }
+        Assert-True -Condition $sawMid 'pscp percent appears on stderr before the upload process ends'
+        Assert-True -Condition ($errFinal -like '*上传进度：*100%*') 'pscp percent continues through 100'
+        Assert-True -Condition ($errFinal.Contains("`n")) 'live progress lines end with a newline'
+        Assert-True -Condition ($errFinal -notlike "*$secret*") 'live progress stderr hides password'
+        Assert-True -Condition ($outFinal -like '*stream-ok*') 'streamed process still returns success'
+        Assert-True -Condition ($outFinal -notlike "*$secret*") 'streamed process stdout hides password'
+        Assert-Equal 0 $liveProc.ExitCode 'streamed process exits zero'
+        Remove-Item -LiteralPath $childScript, $stderrLive, $stdoutLive -Force -ErrorAction SilentlyContinue
+    }
 
     $script:pscpCalls = 0
     $script:probeCalls = 0
@@ -1019,6 +1156,8 @@ The server's host key does not match the one PuTTY has cached for this server
         }
     }
 } finally {
+    $script:WincSftpLiveLog = $false
+    $script:WincSftpLiveCapture = $null
     $script:WincSftpProcessHandler = $null
     $script:WincSftpHostKeyProbeHandler = $null
     $script:WincSftpHostKeyLiveFetchHandler = $null
