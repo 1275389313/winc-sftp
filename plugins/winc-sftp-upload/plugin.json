@@ -5,7 +5,7 @@
   "id": "winc-sftp.upload",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "winc": ">=0.3.978",
   "license": "MIT",
   "platforms": ["windows"],
@@ -18,6 +18,16 @@
     {
       "program": "powershell",
       "message": "需要 Windows PowerShell 来读取 .vscode/sftp.json 并调用 pscp。"
+    },
+    {
+      "program": "pscp",
+      "message": "需要 PuTTY 的 pscp。请安装 PuTTY，并确认 pscp 能被找到。",
+      "url": "https://www.chiark.greenend.org.uk/~sgtatham/putty/"
+    },
+    {
+      "program": "psftp",
+      "message": "需要 PuTTY 的 psftp。请安装 PuTTY，并确认 psftp 能被找到。",
+      "url": "https://www.chiark.greenend.org.uk/~sgtatham/putty/"
     }
   ],
   "contributes": {
@@ -43,6 +53,7 @@
         "in": "background",
         "save": "file",
         "output": "notify",
+        "when": { "projectFiles": [".vscode/sftp.json"] },
         "platforms": ["windows"]
       },
       {
@@ -67,6 +78,7 @@
         "in": "background",
         "save": "all",
         "output": "notify",
+        "when": { "projectFiles": [".vscode/sftp.json"] },
         "platforms": ["windows"]
       },
       {
@@ -91,6 +103,7 @@
         "in": "background",
         "save": "none",
         "output": "notify",
+        "when": { "projectFiles": [".vscode/sftp.json"] },
         "runOnSave": { "projectFiles": [".vscode/sftp.json"] },
         "platforms": ["windows"]
       }
@@ -98,15 +111,17 @@
     "menus": [
       {
         "command": "upload-file",
-        "where": ["file", "editor"],
+        "where": ["file", "editor", "tab"],
         "title": "%menu.uploadFile%",
-        "icon": "winc:upload"
+        "icon": "winc:upload",
+        "when": { "projectFiles": [".vscode/sftp.json"] }
       },
       {
         "command": "upload-folder",
         "where": ["folder"],
         "title": "%menu.uploadFolder%",
-        "icon": "winc:upload"
+        "icon": "winc:upload",
+        "when": { "projectFiles": [".vscode/sftp.json"] }
       }
     ]
   }
