@@ -9,6 +9,10 @@ $script:WincSftpHostKeyMismatchConfirmHandler = $null
 $script:WincSftpHostKeyMemoryStore = $null
 $script:WincSftpHostKeyStorePath = $null
 $script:WincSftpHostKeyDialogTimeoutSeconds = 600
+$script:WincSftpHostKeyLiveFetchHandler = $null
+
+$hostKeyFetchLib = Join-Path $PSScriptRoot 'HostKeyFetch.ps1'
+. $hostKeyFetchLib
 
 function ConvertTo-WincSftpRegistryHostName {
     param([string]$HostName)
@@ -488,11 +492,16 @@ function ConvertFrom-WincSftpKeyscanOutput {
     param(
         [string]$Output,
         [string]$HostName,
-        [int]$Port
+        [int]$Port,
+        [switch]$AcceptAnyHost
     )
     $keys = New-Object System.Collections.Generic.List[object]
     if ([string]::IsNullOrWhiteSpace($Output)) {
         return @()
+    }
+    $normalizedHost = $HostName
+    if ($normalizedHost.StartsWith('[') -and $normalizedHost.EndsWith(']')) {
+        $normalizedHost = $normalizedHost.Substring(1, $normalizedHost.Length - 2)
     }
     foreach ($line in ($Output -split '\r?\n')) {
         $trim = $line.Trim()
@@ -500,13 +509,15 @@ function ConvertFrom-WincSftpKeyscanOutput {
         $parts = $trim -split '\s+', 3
         if ($parts.Count -lt 3) { continue }
         $hostField = $parts[0]
-        $matched = $false
-        if ($hostField -eq $HostName) { $matched = $true }
-        if ($hostField -eq ('[' + $HostName + ']:' + $Port)) { $matched = $true }
-        if ($hostField -eq ($HostName + ':' + $Port)) { $matched = $true }
-        foreach ($alias in @($hostField.Split(','))) {
-            if ($alias -eq $HostName) { $matched = $true }
-            if ($alias -eq ('[' + $HostName + ']:' + $Port)) { $matched = $true }
+        $matched = [bool]$AcceptAnyHost
+        if (-not $matched) {
+            if ($hostField -eq $HostName -or $hostField -eq $normalizedHost) { $matched = $true }
+            if ($hostField -eq ('[' + $normalizedHost + ']:' + $Port)) { $matched = $true }
+            if ($hostField -eq ($normalizedHost + ':' + $Port)) { $matched = $true }
+            foreach ($alias in @($hostField.Split(','))) {
+                if ($alias -eq $HostName -or $alias -eq $normalizedHost) { $matched = $true }
+                if ($alias -eq ('[' + $normalizedHost + ']:' + $Port)) { $matched = $true }
+            }
         }
         if (-not $matched) { continue }
         try {
@@ -526,9 +537,16 @@ function Find-WincSftpSshKeyscan {
     if ($command -and $command.Source -and (Test-Path -LiteralPath $command.Source -PathType Leaf)) {
         return $command.Source
     }
-    $windows = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keyscan.exe'
-    if ($env:SystemRoot -and (Test-Path -LiteralPath $windows -PathType Leaf)) {
-        return $windows
+    $roots = @()
+    if ($env:SystemRoot) { $roots += $env:SystemRoot }
+    if ($env:WINDIR -and $roots -notcontains $env:WINDIR) { $roots += $env:WINDIR }
+    foreach ($root in $roots) {
+        foreach ($relative in @('System32\OpenSSH\ssh-keyscan.exe', 'Sysnative\OpenSSH\ssh-keyscan.exe')) {
+            $windows = Join-Path $root $relative
+            if (Test-Path -LiteralPath $windows -PathType Leaf) {
+                return $windows
+            }
+        }
     }
     return $null
 }
@@ -777,6 +795,25 @@ function Invoke-WincSftpHostKeyPscpProbe {
     }
 }
 
+function Invoke-WincSftpSshKeyscan {
+    param(
+        [string]$Tool,
+        [string]$HostName,
+        [int]$Port,
+        [switch]$UseTimeoutFlag
+    )
+    $scanHost = $HostName
+    if ($scanHost.StartsWith('[') -and $scanHost.EndsWith(']')) {
+        $scanHost = $scanHost.Substring(1, $scanHost.Length - 2)
+    }
+    $argumentList = @('-p', [string]$Port)
+    if ($UseTimeoutFlag) {
+        $argumentList = @('-T', '8') + $argumentList
+    }
+    $argumentList += $scanHost
+    return Invoke-WincSftpProcess -FilePath $Tool -ArgumentList $argumentList -Password '' -TimeoutSeconds 12
+}
+
 function Get-WincSftpLiveHostKeysFromKeyscan {
     param(
         [string]$HostName,
@@ -786,12 +823,43 @@ function Get-WincSftpLiveHostKeysFromKeyscan {
     if ([string]::IsNullOrWhiteSpace($tool)) {
         return @()
     }
-    try {
-        $result = Invoke-WincSftpProcess -FilePath $tool -ArgumentList @('-T', '8', '-p', [string]$Port, $HostName) -Password '' -TimeoutSeconds 12
-    } catch {
-        return @()
+    $outputs = New-Object System.Collections.Generic.List[string]
+    foreach ($useTimeout in @($true, $false)) {
+        try {
+            $result = Invoke-WincSftpSshKeyscan -Tool $tool -HostName $HostName -Port $Port -UseTimeoutFlag:$useTimeout
+            if ($result -and -not [string]::IsNullOrWhiteSpace([string]$result.Output)) {
+                [void]$outputs.Add([string]$result.Output)
+            }
+            $parsed = @(ConvertFrom-WincSftpKeyscanOutput -Output $result.Output -HostName $HostName -Port $Port -AcceptAnyHost)
+            if ($parsed.Count -gt 0) {
+                return $parsed
+            }
+        } catch {
+            continue
+        }
     }
-    return @(ConvertFrom-WincSftpKeyscanOutput -Output $result.Output -HostName $HostName -Port $Port)
+    foreach ($output in $outputs) {
+        $parsed = @(ConvertFrom-WincSftpKeyscanOutput -Output $output -HostName $HostName -Port $Port -AcceptAnyHost)
+        if ($parsed.Count -gt 0) {
+            return $parsed
+        }
+    }
+    return @()
+}
+
+function Get-WincSftpLiveHostKeys {
+    param(
+        [string]$HostName,
+        [int]$Port
+    )
+    if ($null -ne $script:WincSftpHostKeyLiveFetchHandler) {
+        return @(& $script:WincSftpHostKeyLiveFetchHandler $HostName $Port)
+    }
+    $liveKeys = @(Get-WincSftpLiveHostKeysFromKeyscan -HostName $HostName -Port $Port)
+    if ($liveKeys.Count -gt 0) {
+        return $liveKeys
+    }
+    return @(Get-WincSftpLiveHostKeysFromSsh -HostName $HostName -Port $Port)
 }
 
 function Get-WincSftpStoredHostKeyDisplays {
@@ -1066,7 +1134,7 @@ function Get-WincSftpHostKeyProbe {
         return & $script:WincSftpHostKeyProbeHandler $HostName $Port $Username $PscpPath
     }
 
-    $liveKeys = @(Get-WincSftpLiveHostKeysFromKeyscan -HostName $HostName -Port $Port)
+    $liveKeys = @(Get-WincSftpLiveHostKeys -HostName $HostName -Port $Port)
     $stored = @(Get-WincSftpStoredHostKeys -HostName $HostName -Port $Port)
 
     if ($liveKeys.Count -gt 0) {
@@ -1106,10 +1174,15 @@ function Get-WincSftpLiveHostKeysAfterConfirm {
 
     $liveKeys = @()
     if ($Probe.PSObject.Properties['LiveKeys'] -and $Probe.LiveKeys) {
-        $liveKeys = @($Probe.LiveKeys)
+        $liveKeys = @($Probe.LiveKeys | Where-Object { $null -ne $_ -and $_.PuttyType -and $_.PuttyValue })
     }
     if ($liveKeys.Count -eq 0) {
-        $liveKeys = @(Get-WincSftpLiveHostKeysFromKeyscan -HostName $HostName -Port $Port)
+        # 确认前若只从 pscp 读到展示用指纹，这里必须再用与首次相同的完整公钥读取办法。
+        if ($null -ne $script:WincSftpHostKeyLiveFetchHandler) {
+            $liveKeys = @(Get-WincSftpLiveHostKeys -HostName $HostName -Port $Port)
+        } elseif ($null -eq $script:WincSftpHostKeyProbeHandler) {
+            $liveKeys = @(Get-WincSftpLiveHostKeys -HostName $HostName -Port $Port)
+        }
     }
     return $liveKeys
 }
@@ -1125,7 +1198,7 @@ function Complete-WincSftpConfirmedHostKeys {
 
     $live = @($LiveKeys)
     if ($live.Count -eq 0) {
-        throw '确认后无法读取当前主机指纹，未能改写信任记录，已取消上传。'
+        throw '确认后无法读取当前主机指纹，未能改写信任记录，已取消上传。未能取得可写入 PuTTY 的主机公钥。'
     }
 
     $wroteTypes = @{}
@@ -1205,6 +1278,9 @@ function Assert-WincSftpHostKeyTrusted {
 
         try {
             $liveKeys = @(Get-WincSftpLiveHostKeysAfterConfirm -Probe $probe -HostName $HostName -Port $Port)
+            if (-not (Test-WincSftpConfirmedFingerprintsMatch -ConfirmedFingerprints $currentFingerprints -LiveKeys $liveKeys)) {
+                throw '确认后主机指纹已变化，已取消上传。'
+            }
             return Complete-WincSftpConfirmedHostKeys -HostName $HostName -Port $Port -LiveKeys $liveKeys -StoredKeys $stored -ReplaceExisting
         } catch {
             throw (ConvertTo-WincSftpAfterConfirmError -Message $_.Exception.Message)
@@ -1226,6 +1302,9 @@ function Assert-WincSftpHostKeyTrusted {
 
     try {
         $liveKeys = @(Get-WincSftpLiveHostKeysAfterConfirm -Probe $probe -HostName $HostName -Port $Port)
+        if (-not (Test-WincSftpConfirmedFingerprintsMatch -ConfirmedFingerprints $fingerprints -LiveKeys $liveKeys)) {
+            throw '确认后主机指纹已变化，已取消上传。'
+        }
         return Complete-WincSftpConfirmedHostKeys -HostName $HostName -Port $Port -LiveKeys $liveKeys -StoredKeys @()
     } catch {
         throw (ConvertTo-WincSftpAfterConfirmError -Message $_.Exception.Message)

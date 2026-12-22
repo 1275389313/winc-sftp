@@ -104,7 +104,7 @@ try {
     $pluginScriptDir = Join-Path $root 'plugins'
     $pluginScriptDir = Join-Path $pluginScriptDir 'winc-sftp-upload'
     $pluginScriptDir = Join-Path $pluginScriptDir 'scripts'
-    foreach ($scriptName in @('HostKey.ps1', 'HostKeyDialog.ps1', 'upload.ps1', 'WincSftp.ps1')) {
+    foreach ($scriptName in @('HostKey.ps1', 'HostKeyFetch.ps1', 'HostKeyDialog.ps1', 'upload.ps1', 'WincSftp.ps1')) {
         $scriptPath = Join-Path $pluginScriptDir $scriptName
         Assert-True -Condition (Test-Path -LiteralPath $scriptPath -PathType Leaf) -Name ("plugin script exists " + $scriptName)
         Assert-True -Condition (Test-WincSftpUtf8Bom -Path $scriptPath) -Name ("plugin script utf8 bom " + $scriptName)
@@ -274,6 +274,14 @@ try {
     $ecdsaConverted = ConvertTo-WincSftpPuttyHostKey -SshKeyType $ecdsaParts[0] -Base64Blob $ecdsaParts[1]
     Assert-Equal 'ecdsa-sha2-nistp256' $ecdsaConverted.PuttyType 'convert ecdsa type'
     Assert-Equal 'nistp256,0x4385ff8a848e63d5165b75895c421e2c0888a610338762066fda84c8151f0eae,0x3242b5e8624ab9d7d85f4c343a9ae78bec24827c4ab626b00aedaa66960d1f42' $ecdsaConverted.PuttyValue 'convert ecdsa putty value'
+
+    $mismatchHostParsed = ConvertFrom-WincSftpKeyscanOutput -Output "203.0.113.10 $ed25519Pub" -HostName 'example.test' -Port 22
+    Assert-Equal 0 @($mismatchHostParsed).Count 'keyscan parser rejects unmatched host by default'
+    $anyHostParsed = ConvertFrom-WincSftpKeyscanOutput -Output "203.0.113.10 $ed25519Pub" -HostName 'example.test' -Port 22 -AcceptAnyHost
+    Assert-Equal 1 @($anyHostParsed).Count 'targeted keyscan accepts keys even if host field differs'
+    Assert-Equal $converted.Fingerprint $anyHostParsed[0].Fingerprint 'targeted keyscan fingerprint matches converted key'
+    $pscpStyle = @('ssh-ed25519 255 ' + $converted.Fingerprint)
+    Assert-True -Condition (Test-WincSftpConfirmedFingerprintsMatch -ConfirmedFingerprints $pscpStyle -LiveKeys @($converted)) 'pscp display fingerprint matches live key'
 
     $unknownParsed = ConvertFrom-WincSftpPscpHostKeyOutput -Output @"
 The host key is not cached for this server:
@@ -446,6 +454,61 @@ The server's host key does not match the one PuTTY has cached for this server
     Assert-Equal 1 $storedAfterEmptyLive.Count 'failed rewrite keeps one saved key'
     Assert-Equal $rsaConverted.PuttyValue $storedAfterEmptyLive[0].PuttyValue 'failed rewrite leaves saved fingerprint unchanged'
 
+    $script:WincSftpHostKeyMemoryStore = @{
+        'rsa2@22:example.test' = $rsaConverted.PuttyValue
+    }
+    $script:WincSftpHostKeyLiveFetchHandler = {
+        param($HostName, $Port)
+        if ($HostName -ne 'example.test' -or $Port -ne 22) {
+            throw 'after confirm live fetch used a different host or port'
+        }
+        return @($liveKey)
+    }
+    $script:WincSftpHostKeyMismatchConfirmHandler = {
+        param($HostName, $Port, $SavedFingerprints, $CurrentFingerprints)
+        return $true
+    }
+    $recovered = Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    Assert-True -Condition (-not $recovered.AcceptHostKeyOnce) 'confirm rereads live keys after pscp-only probe'
+    $storedAfterRecover = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
+    Assert-Equal $liveKey.PuttyValue $storedAfterRecover[0].PuttyValue 'confirm after empty live keys still rewrites store'
+
+    $script:WincSftpHostKeyMemoryStore = @{}
+    $script:WincSftpHostKeyProbeHandler = {
+        param($HostName, $Port, $Username, $PscpPath)
+        return [pscustomobject]@{
+            Status       = 'Unknown'
+            Fingerprints = @('ssh-ed25519 255 ' + $liveKey.Fingerprint)
+            LiveKeys     = @()
+            Output       = ''
+        }
+    }
+    $script:WincSftpHostKeyConfirmHandler = {
+        param($HostName, $Port, $Fingerprints)
+        return $true
+    }
+    $script:WincSftpHostKeyLiveFetchHandler = {
+        param($HostName, $Port)
+        return @($liveKey)
+    }
+    $unknownRecovered = Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    Assert-True -Condition (-not $unknownRecovered.AcceptHostKeyOnce) 'unknown confirm rereads live keys after pscp-only probe'
+    $storedAfterUnknownRecover = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
+    Assert-Equal 1 $storedAfterUnknownRecover.Count 'unknown confirm writes store after reread'
+    Assert-Equal $liveKey.PuttyValue $storedAfterUnknownRecover[0].PuttyValue 'unknown confirm stores reread fingerprint'
+
+    $script:WincSftpHostKeyMemoryStore = @{}
+    $script:WincSftpHostKeyLiveFetchHandler = {
+        param($HostName, $Port)
+        return @()
+    }
+    Assert-Throws -Name 'confirm reread still fails when live keys stay empty' -Contains '确认后无法读取当前主机指纹' -MustNotContain $secret -Script {
+        Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    }
+    $storedAfterUnknownEmpty = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
+    Assert-Equal 0 $storedAfterUnknownEmpty.Count 'failed unknown reread does not write trust record'
+    $script:WincSftpHostKeyLiveFetchHandler = $null
+
     $uploadProject = New-TestProject
     [void]$projects.Add($uploadProject)
     Write-TestConfig $uploadProject @"
@@ -524,9 +587,49 @@ The server's host key does not match the one PuTTY has cached for this server
     Assert-True -Condition (-not [string]::IsNullOrWhiteSpace($missingFileText)) 'cli upload failure still prints reason'
     Assert-True -Condition ($missingFileText -like '*要上传的文件不存在*') 'cli upload failure reason is visible'
     Assert-True -Condition ($missingFileText -notlike "*$secret*") 'cli upload failure hides password'
+
+    $python = Get-Command 'python3' -ErrorAction SilentlyContinue
+    if (-not $python) {
+        $python = Get-Command 'python' -ErrorAction SilentlyContinue
+    }
+    if ($python) {
+        $mock = Join-Path $PSScriptRoot 'ssh_kex_mock.py'
+        $blob = $liveKey.Base64Blob
+        $stdoutFile = [System.IO.Path]::GetTempFileName()
+        $stderrFile = [System.IO.Path]::GetTempFileName()
+        $mockProc = Start-Process -FilePath $python.Source -ArgumentList @($mock, $blob) -PassThru -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile -NoNewWindow
+        try {
+            $portText = ''
+            for ($i = 0; $i -lt 50; $i++) {
+                Start-Sleep -Milliseconds 100
+                if (Test-Path -LiteralPath $stdoutFile) {
+                    $portText = [System.IO.File]::ReadAllText($stdoutFile)
+                }
+                if ($portText -match 'PORT=(\d+)') { break }
+                if ($mockProc.HasExited) { break }
+            }
+            Assert-True -Condition ($portText -match 'PORT=(\d+)') 'local ssh kex mock started'
+            if ($portText -match 'PORT=(\d+)') {
+                $mockPort = [int]$Matches[1]
+                $sshKeys = @(Get-WincSftpLiveHostKeysFromSsh -HostName '127.0.0.1' -Port $mockPort)
+                Assert-Equal 1 $sshKeys.Count 'native ssh handshake reads host key without ssh-keyscan'
+                if ($sshKeys.Count -gt 0) {
+                    Assert-Equal $liveKey.Fingerprint $sshKeys[0].Fingerprint 'native ssh handshake fingerprint matches fixture'
+                    Assert-Equal $liveKey.PuttyValue $sshKeys[0].PuttyValue 'native ssh handshake putty value matches fixture'
+                }
+            }
+        } finally {
+            if ($mockProc -and -not $mockProc.HasExited) {
+                try { $mockProc.Kill() } catch { }
+            }
+            Remove-Item -LiteralPath $stdoutFile -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $stderrFile -Force -ErrorAction SilentlyContinue
+        }
+    }
 } finally {
     $script:WincSftpProcessHandler = $null
     $script:WincSftpHostKeyProbeHandler = $null
+    $script:WincSftpHostKeyLiveFetchHandler = $null
     $script:WincSftpHostKeyConfirmHandler = $null
     $script:WincSftpHostKeyMismatchConfirmHandler = $null
     foreach ($dir in $projects) {
