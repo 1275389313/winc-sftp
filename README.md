@@ -9,6 +9,8 @@ Winc 第一期 SFTP 右键上传插件。插件目录是 [`plugins/winc-sftp-upl
 3. 开发时选择「加载开发插件」，指向 `plugins/winc-sftp-upload`。也可以选择该插件目录，或用 `winc plugin pack plugins/winc-sftp-upload` 打成 ZIP 再安装。
 4. 启用插件，批准启动 `powershell`、`pscp`、`psftp`。
 
+若你已经加载过开发插件，先重新拉取本仓库，再在 Winc 里重新加载该开发插件。仍看到旧脚本时，移除后再加载同一目录。插件脚本现为带 BOM 的 UTF-8，这样 Windows PowerShell 5.1 能按 UTF-8 解析中文。
+
 ## 怎么用
 
 项目里放好 `.vscode/sftp.json` 后，在编辑区或文件树对一个文件右键，选择「SFTP：上传此文件」。
@@ -27,3 +29,5 @@ Winc 第一期 SFTP 右键上传插件。插件目录是 [`plugins/winc-sftp-upl
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-WincSftp.ps1
 winc plugin check .\plugins\winc-sftp-upload
 ```
+
+本地检查会确认 `HostKey.ps1`、`upload.ps1`、`WincSftp.ps1` 带 UTF-8 BOM，并且能被 PowerShell 解析。

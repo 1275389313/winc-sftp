@@ -9,7 +9,9 @@
 3. 选择「加载开发插件」，指向本仓库的 `plugins/winc-sftp-upload` 目录；或选择该目录 / 打包后的 ZIP 安装。
 4. 启用插件，并批准它启动 `powershell`、`pscp` 和 `psftp`。
 
-本插件面向 Winc 0.3.978 及以上，仅支持 Windows。
+若已经加载过开发插件，先重新拉取本仓库，再重新加载该开发插件。仍看到旧脚本时，移除后再加载同一目录。
+
+本插件面向 Winc 0.3.978 及以上，仅支持 Windows。脚本使用带 BOM 的 UTF-8，以便 Windows PowerShell 5.1 正确解析中文。
 
 ## 配置
 

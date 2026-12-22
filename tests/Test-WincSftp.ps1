@@ -62,8 +62,64 @@ function Write-TestConfig {
     [System.IO.File]::WriteAllText($path, $Json, $utf8)
 }
 
+function Test-WincSftpUtf8Bom {
+    param([string]$Path)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    return ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+}
+
+function Get-WincSftpParseErrors {
+    param([string]$Path)
+    $tokens = $null
+    $errors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$tokens, [ref]$errors)
+    return @($errors)
+}
+
+function Test-WincSftpGbkWouldBreakQuotes {
+    param([string]$Utf8Text)
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Utf8Text)
+    $i = 0
+    $keptQuotes = 0
+    $expectedQuotes = ([regex]::Matches($Utf8Text, "'")).Count
+    while ($i -lt $bytes.Length) {
+        $b = $bytes[$i]
+        if ($b -ge 0x81 -and $b -le 0xFE -and ($i + 1) -lt $bytes.Length) {
+            $trail = $bytes[$i + 1]
+            if ($trail -eq 0x27) {
+                $i += 2
+                continue
+            }
+            $i += 2
+            continue
+        }
+        if ($b -eq 0x27) { $keptQuotes++ }
+        $i++
+    }
+    return ($expectedQuotes -gt 0 -and $keptQuotes -lt $expectedQuotes)
+}
+
 $projects = New-Object System.Collections.Generic.List[string]
 try {
+    $pluginScriptDir = Join-Path $root 'plugins'
+    $pluginScriptDir = Join-Path $pluginScriptDir 'winc-sftp-upload'
+    $pluginScriptDir = Join-Path $pluginScriptDir 'scripts'
+    foreach ($scriptName in @('HostKey.ps1', 'upload.ps1', 'WincSftp.ps1')) {
+        $scriptPath = Join-Path $pluginScriptDir $scriptName
+        Assert-True -Condition (Test-Path -LiteralPath $scriptPath -PathType Leaf) -Name ("plugin script exists " + $scriptName)
+        Assert-True -Condition (Test-WincSftpUtf8Bom -Path $scriptPath) -Name ("plugin script utf8 bom " + $scriptName)
+        $parseErrors = @(Get-WincSftpParseErrors -Path $scriptPath)
+        Assert-Equal 0 $parseErrors.Count ("plugin script parse " + $scriptName)
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        $scriptText = [System.IO.File]::ReadAllText($scriptPath, $utf8)
+        Assert-True -Condition ($scriptText -notmatch [char]0xFFFD) -Name ("plugin script utf8 text " + $scriptName)
+    }
+    $hostKeyPath = Join-Path $pluginScriptDir 'HostKey.ps1'
+    $hostKeyUtf8 = New-Object System.Text.UTF8Encoding $false
+    $hostKeyText = [System.IO.File]::ReadAllText($hostKeyPath, $hostKeyUtf8)
+    Assert-True -Condition ($hostKeyText.Contains('主机公钥格式无效')) -Name 'HostKey.ps1 keeps Chinese error text'
+    Assert-True -Condition (Test-WincSftpGbkWouldBreakQuotes -Utf8Text $hostKeyText) -Name 'HostKey.ps1 needs BOM so GBK misread cannot swallow quotes'
+
     $project = New-TestProject
     [void]$projects.Add($project)
     $secret = 'fake-password-not-real'
