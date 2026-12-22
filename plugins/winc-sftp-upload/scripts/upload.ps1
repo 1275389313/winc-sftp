@@ -9,16 +9,49 @@
 )
 
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+try {
+    [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+} catch {
+}
+
+function Write-WincSftpRawFailure {
+    param([string]$Message)
+    $text = $Message
+    if ([string]::IsNullOrWhiteSpace($text)) {
+        $text = '上传失败。'
+    }
+    try { [Console]::Error.WriteLine($text) } catch { }
+    try { [Console]::Out.WriteLine($text) } catch { }
+    try { [Console]::Out.Flush() } catch { }
+    try { [Console]::Error.Flush() } catch { }
+}
 
 $lib = Join-Path $PSScriptRoot 'WincSftp.ps1'
-. $lib
+try {
+    . $lib
+} catch {
+    Write-WincSftpRawFailure ('无法加载上传脚本：' + $_.Exception.Message)
+    exit 1
+}
 
 function Write-WincSftpFailure {
     param([string]$Message)
-    $text = Protect-WincSftpText -Text $Message -Password ''
-    [Console]::Error.WriteLine($text)
+    $text = $Message
+    try {
+        $text = Protect-WincSftpText -Text $Message -Password ''
+    } catch {
+        $text = $Message
+    }
+    Write-WincSftpRawFailure $text
     exit 1
+}
+
+trap {
+    $message = $_.Exception.Message
+    if ([string]::IsNullOrWhiteSpace($message)) {
+        $message = '上传失败。'
+    }
+    Write-WincSftpFailure $message
 }
 
 try {
@@ -32,7 +65,11 @@ try {
     if (-not $result.Ok) {
         Write-WincSftpFailure '上传失败。'
     }
-    Write-Output $result.Message
+    if ([string]::IsNullOrWhiteSpace([string]$result.Message)) {
+        Write-Output '上传成功。'
+    } else {
+        Write-Output $result.Message
+    }
     exit 0
 } catch {
     $message = $_.Exception.Message

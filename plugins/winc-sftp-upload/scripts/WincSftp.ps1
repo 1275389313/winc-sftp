@@ -11,6 +11,9 @@ try {
     # PowerShell 已加载该程序集时可以继续。
 }
 
+$script:WincSftpProcessHandler = $null
+$script:WincSftpUploadTimeoutSeconds = 180
+
 function Get-WincSftpText {
     param([string]$Path)
     $bytes = [System.IO.File]::ReadAllBytes($Path)
@@ -386,6 +389,15 @@ function Invoke-WincSftpProcess {
         [string]$StandardInput
     )
 
+    if ($null -ne $script:WincSftpProcessHandler) {
+        return & $script:WincSftpProcessHandler $FilePath $ArgumentList $Password $TimeoutSeconds $StandardInput
+    }
+
+    if ($TimeoutSeconds -le 0) {
+        $TimeoutSeconds = [int]$script:WincSftpUploadTimeoutSeconds
+        if ($TimeoutSeconds -le 0) { $TimeoutSeconds = 180 }
+    }
+
     $quoted = foreach ($arg in $ArgumentList) {
         ConvertTo-WincSftpWindowsArgument $arg
     }
@@ -406,14 +418,10 @@ function Invoke-WincSftpProcess {
     }
     $stdoutTask = $process.StandardOutput.ReadToEndAsync()
     $stderrTask = $process.StandardError.ReadToEndAsync()
-    if ($TimeoutSeconds -gt 0) {
-        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-            try { $process.Kill() } catch { }
-            try { $process.WaitForExit() } catch { }
-            throw '连接服务器超时。'
-        }
-    } else {
-        $process.WaitForExit()
+    if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+        try { $process.Kill() } catch { }
+        try { $process.WaitForExit() } catch { }
+        throw '连接服务器超时。'
     }
     $stdout = $stdoutTask.Result
     $stderr = $stderrTask.Result
@@ -505,20 +513,15 @@ function New-WincSftpRemoteDirectories {
         [System.IO.File]::WriteAllLines($batch, $lines.ToArray(), $utf8)
 
         $hostTarget = Format-WincSftpHostTarget -Username $Target.Config.Username -HostName $Target.Config.Host
-        $args = @()
-        if (-not $AcceptHostKeyOnce) {
-            $args += '-batch'
-        }
-        $args += @(
+        $args = @(
+            '-batch',
             '-be',
             '-P', [string]$Target.Config.Port,
             '-pwfile', $PasswordFile,
             '-b', $batch,
             $hostTarget
         )
-        $stdin = $null
-        if ($AcceptHostKeyOnce) { $stdin = "y`n" }
-        $result = Invoke-WincSftpProcess -FilePath $PsftpPath -ArgumentList $args -Password $Target.Config.Password -StandardInput $stdin
+        $result = Invoke-WincSftpProcess -FilePath $PsftpPath -ArgumentList $args -Password $Target.Config.Password -TimeoutSeconds $script:WincSftpUploadTimeoutSeconds
         if (Test-WincSftpHostKeyMismatch $result.Output) {
             return [pscustomobject]@{
                 Ok = $false
@@ -551,20 +554,15 @@ function Invoke-WincSftpPscpUpload {
 
     $hostTarget = Format-WincSftpHostTarget -Username $Target.Config.Username -HostName $Target.Config.Host
     $remoteSpec = $hostTarget + ':' + $Target.RemotePath
-    $args = @()
-    if (-not $AcceptHostKeyOnce) {
-        $args += '-batch'
-    }
-    $args += @(
+    $args = @(
+        '-batch',
         '-sftp',
         '-P', [string]$Target.Config.Port,
         '-pwfile', $PasswordFile,
         $Target.LocalFile,
         $remoteSpec
     )
-    $stdin = $null
-    if ($AcceptHostKeyOnce) { $stdin = "y`n" }
-    return Invoke-WincSftpProcess -FilePath $PscpPath -ArgumentList $args -Password $Target.Config.Password -StandardInput $stdin
+    return Invoke-WincSftpProcess -FilePath $PscpPath -ArgumentList $args -Password $Target.Config.Password -TimeoutSeconds $script:WincSftpUploadTimeoutSeconds
 }
 
 function Invoke-WincSftpUpload {
@@ -610,7 +608,7 @@ function Invoke-WincSftpUpload {
                 }
             }
             if (Test-WincSftpHostKeyMismatch $upload.Output) {
-                throw '主机指纹仍与已保存记录不一致，已取消上传。已保存的指纹保持不变。'
+                throw '主机指纹仍与已保存记录不一致，已取消上传。'
             }
         }
         if (Test-WincSftpHostKeyFailure $upload.Output) {
@@ -643,7 +641,7 @@ function Invoke-WincSftpUpload {
                     $mkdirMismatch = [bool]$mkdir.HostKeyMismatch
                 }
                 if ($mkdirMismatch) {
-                    throw '主机指纹仍与已保存记录不一致，已取消上传。已保存的指纹保持不变。'
+                    throw '主机指纹仍与已保存记录不一致，已取消上传。'
                 }
                 throw $mkdir.Output
             }
@@ -668,7 +666,7 @@ function Invoke-WincSftpUpload {
                     }
                 }
                 if (Test-WincSftpHostKeyMismatch $upload.Output) {
-                    throw '主机指纹仍与已保存记录不一致，已取消上传。已保存的指纹保持不变。'
+                    throw '主机指纹仍与已保存记录不一致，已取消上传。'
                 }
             }
             if (Test-WincSftpHostKeyFailure $upload.Output) {

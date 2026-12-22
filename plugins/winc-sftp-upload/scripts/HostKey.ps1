@@ -8,6 +8,7 @@ $script:WincSftpHostKeyConfirmHandler = $null
 $script:WincSftpHostKeyMismatchConfirmHandler = $null
 $script:WincSftpHostKeyMemoryStore = $null
 $script:WincSftpHostKeyStorePath = $null
+$script:WincSftpHostKeyDialogTimeoutSeconds = 600
 
 function ConvertTo-WincSftpRegistryHostName {
     param([string]$HostName)
@@ -502,6 +503,11 @@ function ConvertFrom-WincSftpKeyscanOutput {
         $matched = $false
         if ($hostField -eq $HostName) { $matched = $true }
         if ($hostField -eq ('[' + $HostName + ']:' + $Port)) { $matched = $true }
+        if ($hostField -eq ($HostName + ':' + $Port)) { $matched = $true }
+        foreach ($alias in @($hostField.Split(','))) {
+            if ($alias -eq $HostName) { $matched = $true }
+            if ($alias -eq ('[' + $HostName + ']:' + $Port)) { $matched = $true }
+        }
         if (-not $matched) { continue }
         try {
             [void]$keys.Add((ConvertTo-WincSftpPuttyHostKey -SshKeyType $parts[1] -Base64Blob $parts[2].Split(' ')[0]))
@@ -645,18 +651,15 @@ function Save-WincSftpStoredHostKey {
     New-ItemProperty -LiteralPath $regPath -Name $name -Value $PuttyValue -PropertyType String -Force | Out-Null
 }
 
-function Remove-WincSftpStoredHostKey {
-    param(
-        [string]$HostName,
-        [int]$Port,
-        [string]$PuttyType
-    )
+function Remove-WincSftpStoredHostKeyName {
+    param([string]$Name)
 
-    $name = Get-WincSftpHostKeyStoreId -KeyType $PuttyType -Port $Port -HostName $HostName
+    if ([string]::IsNullOrWhiteSpace($Name)) { return }
+
     $map = Get-WincSftpHostKeyStoreMap
     if ($null -ne $map) {
-        if ($map.ContainsKey($name)) {
-            $map.Remove($name)
+        if ($map.ContainsKey($Name)) {
+            $map.Remove($Name)
             Save-WincSftpHostKeyStoreMap -Map $map
         }
         return
@@ -668,7 +671,35 @@ function Remove-WincSftpStoredHostKey {
 
     $regPath = 'HKCU:\Software\SimonTatham\PuTTY\SshHostKeys'
     if (Test-Path -LiteralPath $regPath) {
-        Remove-ItemProperty -LiteralPath $regPath -Name $name -ErrorAction SilentlyContinue
+        Remove-ItemProperty -LiteralPath $regPath -Name $Name -ErrorAction SilentlyContinue
+    }
+}
+
+function Remove-WincSftpStoredHostKey {
+    param(
+        [string]$HostName,
+        [int]$Port,
+        [string]$PuttyType
+    )
+
+    $name = Get-WincSftpHostKeyStoreId -KeyType $PuttyType -Port $Port -HostName $HostName
+    Remove-WincSftpStoredHostKeyName -Name $name
+}
+
+function Remove-WincSftpStoredHostKeyEntry {
+    param(
+        $Entry,
+        [string]$HostName,
+        [int]$Port
+    )
+
+    if ($null -eq $Entry) { return }
+    if ($Entry.PSObject.Properties['Name'] -and -not [string]::IsNullOrWhiteSpace([string]$Entry.Name)) {
+        Remove-WincSftpStoredHostKeyName -Name ([string]$Entry.Name)
+        return
+    }
+    if ($Entry.PSObject.Properties['PuttyType'] -and $Entry.PuttyType) {
+        Remove-WincSftpStoredHostKey -HostName $HostName -Port $Port -PuttyType ([string]$Entry.PuttyType)
     }
 }
 
@@ -844,6 +875,25 @@ function Format-WincSftpChangedHostKeyPrompt {
     return ($lines -join [Environment]::NewLine)
 }
 
+function Get-WincSftpPowerShellPath {
+    try {
+        $current = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        if (-not [string]::IsNullOrWhiteSpace($current) -and (Test-Path -LiteralPath $current -PathType Leaf)) {
+            return $current
+        }
+    } catch {
+    }
+    $command = Get-Command 'powershell.exe' -ErrorAction SilentlyContinue
+    if ($command -and $command.Source -and (Test-Path -LiteralPath $command.Source -PathType Leaf)) {
+        return $command.Source
+    }
+    $command = Get-Command 'powershell' -ErrorAction SilentlyContinue
+    if ($command -and $command.Source -and (Test-Path -LiteralPath $command.Source -PathType Leaf)) {
+        return $command.Source
+    }
+    throw '找不到 PowerShell，无法显示主机指纹确认窗口。'
+}
+
 function Show-WincSftpHostKeyDialog {
     param(
         [string]$Title,
@@ -863,77 +913,88 @@ function Show-WincSftpHostKeyDialog {
         throw '当前环境无法显示主机指纹确认窗口。'
     }
 
-    $code = {
-        param($DialogTitle, $Text, $AcceptText, $DialogWidth, $DialogHeight)
-        Add-Type -AssemblyName System.Windows.Forms
-        Add-Type -AssemblyName System.Drawing
-        $form = New-Object System.Windows.Forms.Form
-        $form.Text = $DialogTitle
-        $form.StartPosition = 'CenterScreen'
-        $form.FormBorderStyle = 'FixedDialog'
-        $form.MaximizeBox = $false
-        $form.MinimizeBox = $false
-        $form.ShowInTaskbar = $true
-        $form.TopMost = $true
-        $form.Width = $DialogWidth
-        $form.Height = $DialogHeight
-        $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
-
-        $box = New-Object System.Windows.Forms.TextBox
-        $box.Multiline = $true
-        $box.ReadOnly = $true
-        $box.ScrollBars = 'Vertical'
-        $box.BorderStyle = 'None'
-        $box.BackColor = $form.BackColor
-        $box.Left = 16
-        $box.Top = 16
-        $box.Width = [Math]::Max(200, $DialogWidth - 50)
-        $box.Height = [Math]::Max(160, $DialogHeight - 120)
-        $box.Text = $Text
-        $form.Controls.Add($box)
-
-        $ok = New-Object System.Windows.Forms.Button
-        $ok.Text = $AcceptText
-        $ok.Left = $DialogWidth - 290
-        $ok.Top = $DialogHeight - 90
-        $ok.Width = 120
-        $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
-        $form.AcceptButton = $ok
-        $form.Controls.Add($ok)
-
-        $cancel = New-Object System.Windows.Forms.Button
-        $cancel.Text = '取消'
-        $cancel.Left = $DialogWidth - 154
-        $cancel.Top = $DialogHeight - 90
-        $cancel.Width = 120
-        $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-        $form.CancelButton = $cancel
-        $form.Controls.Add($cancel)
-
-        $result = $form.ShowDialog()
-        $form.Dispose()
-        return ($result -eq [System.Windows.Forms.DialogResult]::OK)
+    $dialogScript = Join-Path $PSScriptRoot 'HostKeyDialog.ps1'
+    if (-not (Test-Path -LiteralPath $dialogScript -PathType Leaf)) {
+        throw '找不到主机指纹确认窗口脚本。'
     }
 
-    if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -eq 'STA') {
-        return [bool](& $code $Title $Message $OkText $Width $Height)
+    $token = [guid]::NewGuid().ToString('N')
+    $messageFile = Join-Path ([System.IO.Path]::GetTempPath()) ('winc-sftp-dialog-' + $token + '.txt')
+    $resultFile = Join-Path ([System.IO.Path]::GetTempPath()) ('winc-sftp-dialog-' + $token + '.result')
+    $utf8Bom = New-Object System.Text.UTF8Encoding $true
+    [System.IO.File]::WriteAllText($messageFile, $Message, $utf8Bom)
+
+    $timeoutSeconds = 600
+    if ($null -ne $script:WincSftpHostKeyDialogTimeoutSeconds -and [int]$script:WincSftpHostKeyDialogTimeoutSeconds -gt 0) {
+        $timeoutSeconds = [int]$script:WincSftpHostKeyDialogTimeoutSeconds
     }
 
-    $runspace = [runspacefactory]::CreateRunspace()
-    $runspace.ApartmentState = 'STA'
-    $runspace.Open()
     try {
-        $ps = [powershell]::Create()
-        $ps.Runspace = $runspace
-        [void]$ps.AddScript($code).AddArgument($Title).AddArgument($Message).AddArgument($OkText).AddArgument($Width).AddArgument($Height)
-        $output = $ps.Invoke()
-        if ($ps.HadErrors) {
-            throw '无法显示主机指纹确认窗口。'
+        $powershellPath = Get-WincSftpPowerShellPath
+        $argumentList = @(
+            '-NoProfile',
+            '-STA',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', $dialogScript,
+            '-Title', $Title,
+            '-MessageFile', $messageFile,
+            '-OkText', $OkText,
+            '-ResultFile', $resultFile,
+            '-Width', [string]$Width,
+            '-Height', [string]$Height
+        )
+        $quoted = foreach ($arg in $argumentList) {
+            ConvertTo-WincSftpWindowsArgument $arg
         }
-        return [bool]($output | Select-Object -Last 1)
+        $start = New-Object System.Diagnostics.ProcessStartInfo
+        $start.FileName = $powershellPath
+        $start.Arguments = ($quoted -join ' ')
+        $start.UseShellExecute = $false
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $start.CreateNoWindow = $false
+        $process = New-Object System.Diagnostics.Process
+        $process.StartInfo = $start
+        [void]$process.Start()
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        if (-not $process.WaitForExit($timeoutSeconds * 1000)) {
+            try { $process.Kill() } catch { }
+            try { $process.WaitForExit() } catch { }
+            throw '主机指纹确认窗口超时，已取消上传。'
+        }
+        $stdout = $stdoutTask.Result
+        $stderr = $stderrTask.Result
+        $detail = (($stderr, $stdout) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join [Environment]::NewLine
+
+        $resultText = ''
+        if (Test-Path -LiteralPath $resultFile -PathType Leaf) {
+            $resultText = [System.IO.File]::ReadAllText($resultFile).Trim()
+        }
+        if ($resultText -eq 'OK') {
+            return $true
+        }
+        if ($resultText -eq 'CANCEL') {
+            return $false
+        }
+        if ($resultText.StartsWith('ERROR:')) {
+            $reason = $resultText.Substring(6).Trim()
+            if ([string]::IsNullOrWhiteSpace($reason)) {
+                $reason = '无法显示主机指纹确认窗口。'
+            }
+            throw $reason
+        }
+        if ($process.ExitCode -ne 0) {
+            $reason = '主机指纹确认窗口异常退出。'
+            if (-not [string]::IsNullOrWhiteSpace($detail)) {
+                $reason = $reason + [Environment]::NewLine + $detail
+            }
+            throw $reason
+        }
+        throw '主机指纹确认窗口没有返回结果，已取消上传。'
     } finally {
-        $runspace.Close()
-        $runspace.Dispose()
+        Remove-Item -LiteralPath $messageFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $resultFile -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -1036,6 +1097,79 @@ function Get-WincSftpHostKeyProbe {
     }
 }
 
+function Get-WincSftpLiveHostKeysAfterConfirm {
+    param(
+        $Probe,
+        [string]$HostName,
+        [int]$Port
+    )
+
+    $liveKeys = @()
+    if ($Probe.PSObject.Properties['LiveKeys'] -and $Probe.LiveKeys) {
+        $liveKeys = @($Probe.LiveKeys)
+    }
+    if ($liveKeys.Count -eq 0) {
+        $liveKeys = @(Get-WincSftpLiveHostKeysFromKeyscan -HostName $HostName -Port $Port)
+    }
+    return $liveKeys
+}
+
+function Complete-WincSftpConfirmedHostKeys {
+    param(
+        [string]$HostName,
+        [int]$Port,
+        $LiveKeys,
+        $StoredKeys,
+        [switch]$ReplaceExisting
+    )
+
+    $live = @($LiveKeys)
+    if ($live.Count -eq 0) {
+        throw '确认后无法读取当前主机指纹，未能改写信任记录，已取消上传。'
+    }
+
+    $wroteTypes = @{}
+    $wrote = $false
+    foreach ($key in $live) {
+        if ($key.PuttyType -and $key.PuttyValue) {
+            Save-WincSftpStoredHostKey -HostName $HostName -Port $Port -PuttyType $key.PuttyType -PuttyValue $key.PuttyValue
+            $wroteTypes[[string]$key.PuttyType] = $true
+            $wrote = $true
+        }
+    }
+    if (-not $wrote) {
+        throw '确认后无法写入主机指纹信任记录，已取消上传。'
+    }
+
+    if ($ReplaceExisting) {
+        foreach ($old in @($StoredKeys)) {
+            if ($null -eq $old) { continue }
+            if ($old.PuttyType -and -not $wroteTypes.ContainsKey([string]$old.PuttyType)) {
+                Remove-WincSftpStoredHostKeyEntry -Entry $old -HostName $HostName -Port $Port
+            }
+        }
+    }
+
+    $storedAfter = @(Get-WincSftpStoredHostKeys -HostName $HostName -Port $Port)
+    $cmp = Compare-WincSftpHostKeys -StoredKeys $storedAfter -LiveKeys $live
+    if ($cmp -ne 'Trusted') {
+        throw '确认后未能写入主机指纹信任记录，已取消上传。'
+    }
+
+    return [pscustomobject]@{ AcceptHostKeyOnce = $false }
+}
+
+function ConvertTo-WincSftpAfterConfirmError {
+    param([string]$Message)
+    if ([string]::IsNullOrWhiteSpace($Message)) {
+        return '确认窗口返回后失败：上传没有完成。'
+    }
+    if ($Message.StartsWith('确认窗口返回后失败：') -or $Message.StartsWith('确认后')) {
+        return $Message
+    }
+    return ('确认窗口返回后失败：' + $Message)
+}
+
 function Assert-WincSftpHostKeyTrusted {
     param(
         [string]$HostName,
@@ -1069,34 +1203,12 @@ function Assert-WincSftpHostKeyTrusted {
             throw '未确认替换主机指纹，已取消上传。已保存的指纹保持不变。'
         }
 
-        $liveKeys = @()
-        if ($probe.PSObject.Properties['LiveKeys'] -and $probe.LiveKeys) {
-            $liveKeys = @($probe.LiveKeys)
+        try {
+            $liveKeys = @(Get-WincSftpLiveHostKeysAfterConfirm -Probe $probe -HostName $HostName -Port $Port)
+            return Complete-WincSftpConfirmedHostKeys -HostName $HostName -Port $Port -LiveKeys $liveKeys -StoredKeys $stored -ReplaceExisting
+        } catch {
+            throw (ConvertTo-WincSftpAfterConfirmError -Message $_.Exception.Message)
         }
-        if ($liveKeys.Count -eq 0) {
-            $liveKeys = @(Get-WincSftpLiveHostKeysFromKeyscan -HostName $HostName -Port $Port)
-        }
-
-        $wroteTypes = @{}
-        $wrote = $false
-        foreach ($key in $liveKeys) {
-            if ($key.PuttyType -and $key.PuttyValue) {
-                Save-WincSftpStoredHostKey -HostName $HostName -Port $Port -PuttyType $key.PuttyType -PuttyValue $key.PuttyValue
-                $wroteTypes[[string]$key.PuttyType] = $true
-                $wrote = $true
-            }
-        }
-        if ($wrote) {
-            foreach ($old in $stored) {
-                if ($old.PuttyType -and -not $wroteTypes.ContainsKey([string]$old.PuttyType)) {
-                    Remove-WincSftpStoredHostKey -HostName $HostName -Port $Port -PuttyType $old.PuttyType
-                }
-            }
-            return [pscustomobject]@{ AcceptHostKeyOnce = $false }
-        }
-
-        # 没法直接写入注册表时，交给随后的 pscp 在用户已确认替换后保存指纹。
-        return [pscustomobject]@{ AcceptHostKeyOnce = $true }
     }
 
     if ($status -ne 'Unknown') {
@@ -1112,26 +1224,10 @@ function Assert-WincSftpHostKeyTrusted {
         throw '未确认主机指纹，已取消上传。'
     }
 
-    $liveKeys = @()
-    if ($probe.PSObject.Properties['LiveKeys'] -and $probe.LiveKeys) {
-        $liveKeys = @($probe.LiveKeys)
+    try {
+        $liveKeys = @(Get-WincSftpLiveHostKeysAfterConfirm -Probe $probe -HostName $HostName -Port $Port)
+        return Complete-WincSftpConfirmedHostKeys -HostName $HostName -Port $Port -LiveKeys $liveKeys -StoredKeys @()
+    } catch {
+        throw (ConvertTo-WincSftpAfterConfirmError -Message $_.Exception.Message)
     }
-    if ($liveKeys.Count -eq 0) {
-        $liveKeys = @(Get-WincSftpLiveHostKeysFromKeyscan -HostName $HostName -Port $Port)
-    }
-
-    $wrote = $false
-    foreach ($key in $liveKeys) {
-        if ($key.PuttyType -and $key.PuttyValue) {
-            Save-WincSftpStoredHostKey -HostName $HostName -Port $Port -PuttyType $key.PuttyType -PuttyValue $key.PuttyValue
-            $wrote = $true
-        }
-    }
-
-    if ($wrote) {
-        return [pscustomobject]@{ AcceptHostKeyOnce = $false }
-    }
-
-    # 没法直接写入注册表时，交给随后的 pscp 在用户已确认后保存指纹。
-    return [pscustomobject]@{ AcceptHostKeyOnce = $true }
 }

@@ -104,7 +104,7 @@ try {
     $pluginScriptDir = Join-Path $root 'plugins'
     $pluginScriptDir = Join-Path $pluginScriptDir 'winc-sftp-upload'
     $pluginScriptDir = Join-Path $pluginScriptDir 'scripts'
-    foreach ($scriptName in @('HostKey.ps1', 'upload.ps1', 'WincSftp.ps1')) {
+    foreach ($scriptName in @('HostKey.ps1', 'HostKeyDialog.ps1', 'upload.ps1', 'WincSftp.ps1')) {
         $scriptPath = Join-Path $pluginScriptDir $scriptName
         Assert-True -Condition (Test-Path -LiteralPath $scriptPath -PathType Leaf) -Name ("plugin script exists " + $scriptName)
         Assert-True -Condition (Test-WincSftpUtf8Bom -Path $scriptPath) -Name ("plugin script utf8 bom " + $scriptName)
@@ -251,6 +251,8 @@ try {
     $badText = (($bad | ForEach-Object { "$_" }) -join "`n")
     $ErrorActionPreference = $prev
     Assert-True -Condition ($badCode -ne 0) 'cli invalid json exits nonzero'
+    Assert-True -Condition (-not [string]::IsNullOrWhiteSpace($badText)) 'cli invalid json still prints failure reason'
+    Assert-True -Condition ($badText -like '*合法 JSON*') 'cli invalid json failure text is visible'
     Assert-True -Condition ($badText -notlike "*$secret*") 'cli invalid json hides password'
 
     $ed25519Pub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDodZ1mjbVfaesTG/r/Dk+4sSXt7nQbj6qbMNAyO2MN0 fixture'
@@ -420,7 +422,113 @@ The server's host key does not match the one PuTTY has cached for this server
     Assert-Equal 0 $script:confirmCalls 'trusted fingerprint skips confirmation'
     Assert-Equal 0 $script:mismatchConfirmCalls 'trusted fingerprint skips mismatch confirmation'
     Assert-True -Condition (-not $trusted.AcceptHostKeyOnce) 'trusted fingerprint continues upload'
+
+    $script:WincSftpHostKeyMemoryStore = @{
+        'rsa2@22:example.test' = $rsaConverted.PuttyValue
+    }
+    $script:WincSftpHostKeyProbeHandler = {
+        param($HostName, $Port, $Username, $PscpPath)
+        return [pscustomobject]@{
+            Status       = 'Mismatch'
+            Fingerprints = @()
+            LiveKeys     = @()
+            Output       = ''
+        }
+    }
+    $script:WincSftpHostKeyMismatchConfirmHandler = {
+        param($HostName, $Port, $SavedFingerprints, $CurrentFingerprints)
+        return $true
+    }
+    Assert-Throws -Name 'confirm without live keys still reports failure' -Contains '确认后无法读取当前主机指纹' -MustNotContain $secret -Script {
+        Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    }
+    $storedAfterEmptyLive = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
+    Assert-Equal 1 $storedAfterEmptyLive.Count 'failed rewrite keeps one saved key'
+    Assert-Equal $rsaConverted.PuttyValue $storedAfterEmptyLive[0].PuttyValue 'failed rewrite leaves saved fingerprint unchanged'
+
+    $uploadProject = New-TestProject
+    [void]$projects.Add($uploadProject)
+    Write-TestConfig $uploadProject @"
+{
+  "host": "example.test",
+  "username": "demo",
+  "password": "$secret",
+  "remotePath": "/var/www/site"
+}
+"@
+    $fakePscp = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    $script:pscpCalls = 0
+    $script:pscpSawBatch = $false
+    $script:WincSftpHostKeyMemoryStore = @{
+        'rsa2@22:example.test' = $rsaConverted.PuttyValue
+    }
+    $script:mismatchConfirmCalls = 0
+    $script:WincSftpHostKeyProbeHandler = {
+        param($HostName, $Port, $Username, $PscpPath)
+        $stored = @(Get-WincSftpStoredHostKeys -HostName $HostName -Port $Port)
+        $cmp = Compare-WincSftpHostKeys -StoredKeys $stored -LiveKeys @($liveKey)
+        return [pscustomobject]@{
+            Status       = $cmp
+            Fingerprints = @($liveKey.Display)
+            LiveKeys     = @($liveKey)
+            Output       = ''
+        }
+    }
+    $script:WincSftpHostKeyMismatchConfirmHandler = {
+        param($HostName, $Port, $SavedFingerprints, $CurrentFingerprints)
+        $script:mismatchConfirmCalls++
+        return $true
+    }
+    $script:WincSftpProcessHandler = {
+        param($FilePath, $ArgumentList, $Password, $TimeoutSeconds, $StandardInput)
+        $script:pscpCalls++
+        if ($ArgumentList -contains '-batch') {
+            $script:pscpSawBatch = $true
+        }
+        return [pscustomobject]@{ ExitCode = 0; Output = 'upload ok' }
+    }
+    $continued = Invoke-WincSftpUpload -ProjectRoot $uploadProject -FilePath (Join-Path $uploadProject 'src\a.txt') -PscpPath $fakePscp
+    Assert-True -Condition $continued.Ok 'confirm mismatch continues upload'
+    Assert-Equal 1 $script:mismatchConfirmCalls 'confirm mismatch asked before upload'
+    Assert-True -Condition ($script:pscpCalls -ge 1) 'confirm mismatch still calls pscp'
+    Assert-True -Condition $script:pscpSawBatch 'confirm mismatch keeps pscp in batch mode'
+    $storedAfterContinue = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
+    Assert-Equal $liveKey.PuttyValue $storedAfterContinue[0].PuttyValue 'confirm mismatch rewrites store before upload'
+
+    $script:pscpCalls = 0
+    $script:WincSftpHostKeyMemoryStore = @{
+        'rsa2@22:example.test' = $rsaConverted.PuttyValue
+    }
+    $script:WincSftpProcessHandler = {
+        param($FilePath, $ArgumentList, $Password, $TimeoutSeconds, $StandardInput)
+        $script:pscpCalls++
+        return [pscustomobject]@{ ExitCode = 1; Output = 'Access denied' }
+    }
+    Assert-Throws -Name 'confirm then upload failure still throws' -Contains '认证未通过' -MustNotContain $secret -Script {
+        Invoke-WincSftpUpload -ProjectRoot $uploadProject -FilePath (Join-Path $uploadProject 'src\a.txt') -PscpPath $fakePscp
+    }
+    Assert-True -Condition ($script:pscpCalls -ge 1) 'failed upload after confirm still called pscp'
+
+    $script:WincSftpProcessHandler = $null
+    $sleepHost = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    Assert-Throws -Name 'hung upload process times out with reason' -Contains '连接服务器超时' -Script {
+        Invoke-WincSftpProcess -FilePath $sleepHost -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep -Seconds 8') -Password '' -TimeoutSeconds 2
+    }
+
+    $ErrorActionPreference = 'Continue'
+    $missingFile = & powershell -NoProfile -ExecutionPolicy Bypass -File $upload -ProjectRoot $uploadProject -FilePath (Join-Path $uploadProject 'src\missing.txt') 2>&1
+    $missingFileCode = $LASTEXITCODE
+    $missingFileText = (($missingFile | ForEach-Object { "$_" }) -join "`n")
+    $ErrorActionPreference = $prev
+    Assert-True -Condition ($missingFileCode -ne 0) 'cli upload failure exits nonzero'
+    Assert-True -Condition (-not [string]::IsNullOrWhiteSpace($missingFileText)) 'cli upload failure still prints reason'
+    Assert-True -Condition ($missingFileText -like '*要上传的文件不存在*') 'cli upload failure reason is visible'
+    Assert-True -Condition ($missingFileText -notlike "*$secret*") 'cli upload failure hides password'
 } finally {
+    $script:WincSftpProcessHandler = $null
+    $script:WincSftpHostKeyProbeHandler = $null
+    $script:WincSftpHostKeyConfirmHandler = $null
+    $script:WincSftpHostKeyMismatchConfirmHandler = $null
     foreach ($dir in $projects) {
         if (Test-Path -LiteralPath $dir) {
             Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
