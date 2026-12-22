@@ -394,7 +394,7 @@ The server's host key does not match the one PuTTY has cached for this server
         return $false
     }
     Assert-Throws -Name 'reject mismatched fingerprint' -Contains '未确认替换主机指纹' -MustNotContain $secret -Script {
-        Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+        Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe' -VerifyLive
     }
     Assert-Equal 0 $script:confirmCalls 'mismatch does not use unknown fingerprint dialog'
     Assert-Equal 1 $script:mismatchConfirmCalls 'mismatch asks for confirmation'
@@ -413,7 +413,7 @@ The server's host key does not match the one PuTTY has cached for this server
         }
         return $true
     }
-    $replaced = Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    $replaced = Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe' -VerifyLive
     Assert-Equal 1 $script:mismatchConfirmCalls 'accept mismatch asks for confirmation'
     Assert-True -Condition (-not $replaced.AcceptHostKeyOnce) 'accepted mismatch writes store'
     $storedAfterReplace = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
@@ -426,7 +426,14 @@ The server's host key does not match the one PuTTY has cached for this server
     }
     $script:confirmCalls = 0
     $script:mismatchConfirmCalls = 0
+    $script:probeCalls = 0
+    $script:WincSftpHostKeyProbeHandler = {
+        param($HostName, $Port, $Username, $PscpPath)
+        $script:probeCalls++
+        throw 'trusted fingerprint should not fetch live host key'
+    }
     $trusted = Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    Assert-Equal 0 $script:probeCalls 'trusted fingerprint skips live host key fetch'
     Assert-Equal 0 $script:confirmCalls 'trusted fingerprint skips confirmation'
     Assert-Equal 0 $script:mismatchConfirmCalls 'trusted fingerprint skips mismatch confirmation'
     Assert-True -Condition (-not $trusted.AcceptHostKeyOnce) 'trusted fingerprint continues upload'
@@ -448,7 +455,7 @@ The server's host key does not match the one PuTTY has cached for this server
         return $true
     }
     Assert-Throws -Name 'confirm without live keys still reports failure' -Contains '确认后无法读取当前主机指纹' -MustNotContain $secret -Script {
-        Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+        Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe' -VerifyLive
     }
     $storedAfterEmptyLive = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
     Assert-Equal 1 $storedAfterEmptyLive.Count 'failed rewrite keeps one saved key'
@@ -468,7 +475,7 @@ The server's host key does not match the one PuTTY has cached for this server
         param($HostName, $Port, $SavedFingerprints, $CurrentFingerprints)
         return $true
     }
-    $recovered = Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    $recovered = Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe' -VerifyLive
     Assert-True -Condition (-not $recovered.AcceptHostKeyOnce) 'confirm rereads live keys after pscp-only probe'
     $storedAfterRecover = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
     Assert-Equal $liveKey.PuttyValue $storedAfterRecover[0].PuttyValue 'confirm after empty live keys still rewrites store'
@@ -548,19 +555,25 @@ The server's host key does not match the one PuTTY has cached for this server
         if ($ArgumentList -contains '-batch') {
             $script:pscpSawBatch = $true
         }
+        if ($script:pscpCalls -eq 1) {
+            return [pscustomobject]@{
+                ExitCode = 1
+                Output   = "WARNING - POTENTIAL SECURITY BREACH!`nThe server's host key does not match the one PuTTY has cached for this server"
+            }
+        }
         return [pscustomobject]@{ ExitCode = 0; Output = 'upload ok' }
     }
     $continued = Invoke-WincSftpUpload -ProjectRoot $uploadProject -FilePath (Join-Path $uploadProject 'src\a.txt') -PscpPath $fakePscp
     Assert-True -Condition $continued.Ok 'confirm mismatch continues upload'
-    Assert-Equal 1 $script:mismatchConfirmCalls 'confirm mismatch asked before upload'
-    Assert-True -Condition ($script:pscpCalls -ge 1) 'confirm mismatch still calls pscp'
+    Assert-Equal 1 $script:mismatchConfirmCalls 'confirm mismatch asked after pscp reports changed fingerprint'
+    Assert-True -Condition ($script:pscpCalls -ge 2) 'confirm mismatch retries pscp after rewrite'
     Assert-True -Condition $script:pscpSawBatch 'confirm mismatch keeps pscp in batch mode'
     $storedAfterContinue = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
     Assert-Equal $liveKey.PuttyValue $storedAfterContinue[0].PuttyValue 'confirm mismatch rewrites store before upload'
 
     $script:pscpCalls = 0
     $script:WincSftpHostKeyMemoryStore = @{
-        'rsa2@22:example.test' = $rsaConverted.PuttyValue
+        'ssh-ed25519@22:example.test' = $liveKey.PuttyValue
     }
     $script:WincSftpProcessHandler = {
         param($FilePath, $ArgumentList, $Password, $TimeoutSeconds, $StandardInput)
@@ -571,6 +584,113 @@ The server's host key does not match the one PuTTY has cached for this server
         Invoke-WincSftpUpload -ProjectRoot $uploadProject -FilePath (Join-Path $uploadProject 'src\a.txt') -PscpPath $fakePscp
     }
     Assert-True -Condition ($script:pscpCalls -ge 1) 'failed upload after confirm still called pscp'
+
+
+    Assert-True -Condition (Test-WincSftpKeyscanTimeoutFlagRejected -Output 'ssh-keyscan: unknown option -- T') 'keyscan timeout flag rejection is detected'
+    Assert-True -Condition (-not (Test-WincSftpKeyscanTimeoutFlagRejected -Output "example.test ssh-ed25519 AAAA")) 'keyscan success output is not treated as timeout-flag rejection'
+
+    $script:probeCalls = 0
+    $script:liveFetchCalls = 0
+    $script:pscpCalls = 0
+    $script:mkdirCalls = 0
+    $script:confirmCalls = 0
+    $script:mismatchConfirmCalls = 0
+    $script:WincSftpHostKeyMemoryStore = @{
+        'ssh-ed25519@22:example.test' = $liveKey.PuttyValue
+    }
+    $script:WincSftpHostKeyProbeHandler = {
+        param($HostName, $Port, $Username, $PscpPath)
+        $script:probeCalls++
+        throw 'trusted upload should not probe host key'
+    }
+    $script:WincSftpHostKeyLiveFetchHandler = {
+        param($HostName, $Port)
+        $script:liveFetchCalls++
+        throw 'trusted upload should not fetch live host key'
+    }
+    $script:WincSftpHostKeyConfirmHandler = {
+        param($HostName, $Port, $Fingerprints)
+        $script:confirmCalls++
+        return $true
+    }
+    $script:WincSftpHostKeyMismatchConfirmHandler = {
+        param($HostName, $Port, $SavedFingerprints, $CurrentFingerprints)
+        $script:mismatchConfirmCalls++
+        return $true
+    }
+    $script:WincSftpProcessHandler = {
+        param($FilePath, $ArgumentList, $Password, $TimeoutSeconds, $StandardInput)
+        if ($ArgumentList -contains '-b') {
+            $script:mkdirCalls++
+            return [pscustomobject]@{ ExitCode = 0; Output = 'mkdir ok' }
+        }
+        $script:pscpCalls++
+        if ($Password -and ($ArgumentList -join ' ') -like "*$Password*") {
+            throw 'password leaked into command line'
+        }
+        return [pscustomobject]@{ ExitCode = 0; Output = 'upload ok' }
+    }
+    $trustedUpload = Invoke-WincSftpUpload -ProjectRoot $uploadProject -FilePath (Join-Path $uploadProject 'src\a.txt') -PscpPath $fakePscp -PsftpPath $fakePscp
+    Assert-True -Condition $trustedUpload.Ok 'trusted upload succeeds with one pscp'
+    Assert-Equal 1 $script:pscpCalls 'trusted upload calls pscp once'
+    Assert-Equal 0 $script:mkdirCalls 'existing remote directory skips mkdir'
+    Assert-Equal 0 $script:probeCalls 'trusted upload skips extra fingerprint probe'
+    Assert-Equal 0 $script:liveFetchCalls 'trusted upload skips extra live fingerprint fetch'
+    Assert-Equal 0 $script:confirmCalls 'trusted upload skips unknown fingerprint dialog'
+    Assert-Equal 0 $script:mismatchConfirmCalls 'trusted upload skips mismatch dialog'
+
+    $script:pscpCalls = 0
+    $script:mkdirCalls = 0
+    $script:probeCalls = 0
+    $script:WincSftpProcessHandler = {
+        param($FilePath, $ArgumentList, $Password, $TimeoutSeconds, $StandardInput)
+        if ($ArgumentList -contains '-b') {
+            $script:mkdirCalls++
+            return [pscustomobject]@{ ExitCode = 0; Output = 'mkdir ok' }
+        }
+        $script:pscpCalls++
+        if ($script:pscpCalls -eq 1) {
+            return [pscustomobject]@{ ExitCode = 1; Output = 'scp: /var/www/site/src/a.txt: No such file or directory' }
+        }
+        return [pscustomobject]@{ ExitCode = 0; Output = 'upload ok' }
+    }
+    $createdUpload = Invoke-WincSftpUpload -ProjectRoot $uploadProject -FilePath (Join-Path $uploadProject 'src\a.txt') -PscpPath $fakePscp -PsftpPath $fakePscp
+    Assert-True -Condition $createdUpload.Ok 'missing remote directory creates then uploads'
+    Assert-Equal 2 $script:pscpCalls 'missing remote directory retries pscp after mkdir'
+    Assert-Equal 1 $script:mkdirCalls 'missing remote directory runs mkdir once'
+    Assert-Equal 0 $script:probeCalls 'missing remote directory still skips fingerprint probe when trusted'
+
+    $script:probeCalls = 0
+    $script:confirmCalls = 0
+    $script:pscpCalls = 0
+    $script:WincSftpHostKeyMemoryStore = @{}
+    $script:WincSftpHostKeyProbeHandler = {
+        param($HostName, $Port, $Username, $PscpPath)
+        $script:probeCalls++
+        return [pscustomobject]@{
+            Status       = 'Unknown'
+            Fingerprints = @($liveKey.Display)
+            LiveKeys     = @($liveKey)
+            Output       = ''
+        }
+    }
+    $script:WincSftpHostKeyConfirmHandler = {
+        param($HostName, $Port, $Fingerprints)
+        $script:confirmCalls++
+        return $true
+    }
+    $script:WincSftpProcessHandler = {
+        param($FilePath, $ArgumentList, $Password, $TimeoutSeconds, $StandardInput)
+        $script:pscpCalls++
+        return [pscustomobject]@{ ExitCode = 0; Output = 'upload ok' }
+    }
+    $unknownUpload = Invoke-WincSftpUpload -ProjectRoot $uploadProject -FilePath (Join-Path $uploadProject 'src\a.txt') -PscpPath $fakePscp
+    Assert-True -Condition $unknownUpload.Ok 'unknown fingerprint confirm then upload'
+    Assert-Equal 1 $script:probeCalls 'unknown fingerprint still probes before upload'
+    Assert-Equal 1 $script:confirmCalls 'unknown fingerprint still asks for confirmation'
+    Assert-Equal 1 $script:pscpCalls 'unknown fingerprint uploads once after confirm'
+
+    $script:WincSftpHostKeyLiveFetchHandler = $null
 
     $script:WincSftpProcessHandler = $null
     $sleepHost = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName

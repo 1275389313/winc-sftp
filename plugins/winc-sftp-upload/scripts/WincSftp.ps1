@@ -596,8 +596,8 @@ function Invoke-WincSftpUpload {
             }
         }
 
-        if (Test-WincSftpHostKeyMismatch $upload.Output) {
-            $trust = Assert-WincSftpHostKeyTrusted -HostName $target.Config.Host -Port $target.Config.Port -Username $target.Config.Username -PscpPath $PscpPath
+        if (Test-WincSftpHostKeyFailure $upload.Output) {
+            $trust = Assert-WincSftpHostKeyTrusted -HostName $target.Config.Host -Port $target.Config.Port -Username $target.Config.Username -PscpPath $PscpPath -VerifyLive
             $acceptOnce = [bool]$trust.AcceptHostKeyOnce
             $upload = Invoke-WincSftpPscpUpload -Target $target -PscpPath $PscpPath -PasswordFile $passwordFile -AcceptHostKeyOnce:$acceptOnce
             if ($upload.ExitCode -eq 0) {
@@ -610,9 +610,9 @@ function Invoke-WincSftpUpload {
             if (Test-WincSftpHostKeyMismatch $upload.Output) {
                 throw '主机指纹仍与已保存记录不一致，已取消上传。'
             }
-        }
-        if (Test-WincSftpHostKeyFailure $upload.Output) {
-            throw '主机指纹尚未被 PuTTY 信任，已取消上传。'
+            if (Test-WincSftpHostKeyFailure $upload.Output) {
+                throw '主机指纹尚未被 PuTTY 信任，已取消上传。'
+            }
         }
 
         $created = $false
@@ -630,7 +630,7 @@ function Invoke-WincSftpUpload {
                     $mkdirMismatch = [bool]$mkdir.HostKeyMismatch
                 }
                 if ($mkdirMismatch) {
-                    $trust = Assert-WincSftpHostKeyTrusted -HostName $target.Config.Host -Port $target.Config.Port -Username $target.Config.Username -PscpPath $PscpPath
+                    $trust = Assert-WincSftpHostKeyTrusted -HostName $target.Config.Host -Port $target.Config.Port -Username $target.Config.Username -PscpPath $PscpPath -VerifyLive
                     $acceptOnce = [bool]$trust.AcceptHostKeyOnce
                     $mkdir = New-WincSftpRemoteDirectories -Target $target -PsftpPath $PsftpPath -PasswordFile $passwordFile -AcceptHostKeyOnce:$acceptOnce
                 }
@@ -654,8 +654,8 @@ function Invoke-WincSftpUpload {
                     RemotePath = $target.RemotePath
                 }
             }
-            if (Test-WincSftpHostKeyMismatch $upload.Output) {
-                $trust = Assert-WincSftpHostKeyTrusted -HostName $target.Config.Host -Port $target.Config.Port -Username $target.Config.Username -PscpPath $PscpPath
+            if (Test-WincSftpHostKeyFailure $upload.Output) {
+                $trust = Assert-WincSftpHostKeyTrusted -HostName $target.Config.Host -Port $target.Config.Port -Username $target.Config.Username -PscpPath $PscpPath -VerifyLive
                 $acceptOnce = [bool]$trust.AcceptHostKeyOnce
                 $upload = Invoke-WincSftpPscpUpload -Target $target -PscpPath $PscpPath -PasswordFile $passwordFile -AcceptHostKeyOnce:$acceptOnce
                 if ($upload.ExitCode -eq 0) {
@@ -668,9 +668,9 @@ function Invoke-WincSftpUpload {
                 if (Test-WincSftpHostKeyMismatch $upload.Output) {
                     throw '主机指纹仍与已保存记录不一致，已取消上传。'
                 }
-            }
-            if (Test-WincSftpHostKeyFailure $upload.Output) {
-                throw '主机指纹尚未被 PuTTY 信任，已取消上传。'
+                if (Test-WincSftpHostKeyFailure $upload.Output) {
+                    throw '主机指纹尚未被 PuTTY 信任，已取消上传。'
+                }
             }
         }
 

@@ -814,6 +814,12 @@ function Invoke-WincSftpSshKeyscan {
     return Invoke-WincSftpProcess -FilePath $Tool -ArgumentList $argumentList -Password '' -TimeoutSeconds 12
 }
 
+function Test-WincSftpKeyscanTimeoutFlagRejected {
+    param([string]$Output)
+    if ([string]::IsNullOrWhiteSpace($Output)) { return $false }
+    return $Output -match '(?i)unknown option|illegal option|invalid option|unrecognized option|usage:.*ssh-keyscan'
+}
+
 function Get-WincSftpLiveHostKeysFromKeyscan {
     param(
         [string]$HostName,
@@ -823,25 +829,26 @@ function Get-WincSftpLiveHostKeysFromKeyscan {
     if ([string]::IsNullOrWhiteSpace($tool)) {
         return @()
     }
-    $outputs = New-Object System.Collections.Generic.List[string]
-    foreach ($useTimeout in @($true, $false)) {
+    $useTimeout = $true
+    for ($i = 0; $i -lt 2; $i++) {
         try {
             $result = Invoke-WincSftpSshKeyscan -Tool $tool -HostName $HostName -Port $Port -UseTimeoutFlag:$useTimeout
-            if ($result -and -not [string]::IsNullOrWhiteSpace([string]$result.Output)) {
-                [void]$outputs.Add([string]$result.Output)
-            }
             $parsed = @(ConvertFrom-WincSftpKeyscanOutput -Output $result.Output -HostName $HostName -Port $Port -AcceptAnyHost)
             if ($parsed.Count -gt 0) {
                 return $parsed
             }
+            if ($useTimeout -and (Test-WincSftpKeyscanTimeoutFlagRejected -Output $result.Output)) {
+                $useTimeout = $false
+                continue
+            }
+            return @()
         } catch {
-            continue
-        }
-    }
-    foreach ($output in $outputs) {
-        $parsed = @(ConvertFrom-WincSftpKeyscanOutput -Output $output -HostName $HostName -Port $Port -AcceptAnyHost)
-        if ($parsed.Count -gt 0) {
-            return $parsed
+            $message = [string]$_.Exception.Message
+            if ($useTimeout -and ($message -match '(?i)unknown option|illegal option|invalid option|unrecognized option')) {
+                $useTimeout = $false
+                continue
+            }
+            return @()
         }
     }
     return @()
@@ -1248,8 +1255,18 @@ function Assert-WincSftpHostKeyTrusted {
         [string]$HostName,
         [int]$Port,
         [string]$Username,
-        [string]$PscpPath
+        [string]$PscpPath,
+        [switch]$VerifyLive
     )
+
+    # 已有 PuTTY 信任记录时，先交给随后的 pscp -batch 核对。
+    # 只有未知指纹，或上传时发现需要核对，才额外连服务器读取指纹。
+    if (-not $VerifyLive) {
+        $storedQuick = @(Get-WincSftpStoredHostKeys -HostName $HostName -Port $Port)
+        if ($storedQuick.Count -gt 0) {
+            return [pscustomobject]@{ AcceptHostKeyOnce = $false }
+        }
+    }
 
     $probe = Get-WincSftpHostKeyProbe -HostName $HostName -Port $Port -Username $Username -PscpPath $PscpPath
     $status = [string]$probe.Status

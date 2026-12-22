@@ -386,6 +386,10 @@ function Get-WincSftpLiveHostKeysFromSsh {
                 return @($key)
             }
         } catch {
+            $message = [string]$_.Exception.Message
+            if ($message -match '超时|连接中断|没有返回 SSH 横幅|Connection refused|actively refused|No connection|Name or service not known|nodename nor servname|network is unreachable|No route to host') {
+                return @()
+            }
             continue
         }
     }
