@@ -196,6 +196,120 @@ try {
     $ErrorActionPreference = $prev
     Assert-True -Condition ($badCode -ne 0) 'cli invalid json exits nonzero'
     Assert-True -Condition ($badText -notlike "*$secret*") 'cli invalid json hides password'
+
+    $ed25519Pub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDodZ1mjbVfaesTG/r/Dk+4sSXt7nQbj6qbMNAyO2MN0 fixture'
+    $edParts = $ed25519Pub.Split(' ')
+    $converted = ConvertTo-WincSftpPuttyHostKey -SshKeyType $edParts[0] -Base64Blob $edParts[1]
+    Assert-Equal 'ssh-ed25519' $converted.PuttyType 'convert ed25519 type'
+    Assert-Equal '0x31822cd67d4cb4d239d3697282c4c428c7e3338a1223abea5538ab3c15779158,0x74c3d88e0c34cca6eae3069d7b7b492cee93c3bffec6c47ada576da359671d3a' $converted.PuttyValue 'convert ed25519 putty value'
+    Assert-Equal 'SHA256:SGdFd0U/ngCZZ3S5sb1nnb934y18jcdd2ZqbjT/jx6g' $converted.Fingerprint 'convert ed25519 fingerprint'
+
+    $rsaPub = 'ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC4rIQbRHhJ7heVW6jET33gNHmwYEu5HAz9e3YAYp+Y7l8XrHTShRUSyEqVfcHdgiySI3UU7Ro6OFtJ72vR8T42Zm0t7BmgNJdh3PgZwbl/ZmIjFlr0Oy1Cx0TtptNKKSgB1oXY5JDsKerWB5xWiBeTPtyUT6J1c6ehOomTN2TDl6VuY2bcE1whje/0WZcfIoZKN8eAR2z61/5jT0T2wGWSUg7DABvLx1yJ4m2ltN7HyU/DIymXkV3KGLcfExcRf6XEdlRHiW1yWMOzOcPZGDyh7LzAOjWpdUHkzb3rMXvYDUoGcGqocd88upojiZU59GvX/Y/qC5u85c1nCBPdm6S/ fixture'
+    $rsaParts = $rsaPub.Split(' ')
+    $rsaConverted = ConvertTo-WincSftpPuttyHostKey -SshKeyType $rsaParts[0] -Base64Blob $rsaParts[1]
+    Assert-Equal 'rsa2' $rsaConverted.PuttyType 'convert rsa type'
+    Assert-True -Condition ($rsaConverted.PuttyValue.StartsWith('0x10001,0xb8ac841b447849ee17955ba8c44f7de03479b0604bb91c0cfd7b7600629f98ee')) 'convert rsa putty value'
+    Assert-Equal 'SHA256:a0FhONZAtfuwLHsnQeXD9wBnHHlrz9jusjitbFVMBzM' $rsaConverted.Fingerprint 'convert rsa fingerprint'
+
+    $ecdsaPub = 'ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEOF/4qEjmPVFlt1iVxCHiwIiKYQM4diBm/ahMgVHw6uMkK16GJKudfYX0w0Oprni+wkgnxKtiawCu2qZpYNH0I= fixture'
+    $ecdsaParts = $ecdsaPub.Split(' ')
+    $ecdsaConverted = ConvertTo-WincSftpPuttyHostKey -SshKeyType $ecdsaParts[0] -Base64Blob $ecdsaParts[1]
+    Assert-Equal 'ecdsa-sha2-nistp256' $ecdsaConverted.PuttyType 'convert ecdsa type'
+    Assert-Equal 'nistp256,0x4385ff8a848e63d5165b75895c421e2c0888a610338762066fda84c8151f0eae,0x3242b5e8624ab9d7d85f4c343a9ae78bec24827c4ab626b00aedaa66960d1f42' $ecdsaConverted.PuttyValue 'convert ecdsa putty value'
+
+    $unknownParsed = ConvertFrom-WincSftpPscpHostKeyOutput -Output @"
+The host key is not cached for this server:
+  example.test (port 22)
+The server's ssh-ed25519 key fingerprint is:
+  ssh-ed25519 255 SHA256:SGdFd0U/ngCZZ3S5sb1nnb934y18jcdd2ZqbjT/jx6g
+"@
+    Assert-Equal 'Unknown' $unknownParsed.Status 'parse unknown host key output'
+    Assert-True -Condition ($unknownParsed.Fingerprints -contains 'ssh-ed25519 255 SHA256:SGdFd0U/ngCZZ3S5sb1nnb934y18jcdd2ZqbjT/jx6g') 'parse fingerprint line'
+
+    $mismatchParsed = ConvertFrom-WincSftpPscpHostKeyOutput -Output @"
+WARNING - POTENTIAL SECURITY BREACH!
+The server's host key does not match the one PuTTY has cached for this server
+"@
+    Assert-Equal 'Mismatch' $mismatchParsed.Status 'parse mismatch host key output'
+
+    $liveKey = $converted
+    $script:WincSftpHostKeyMemoryStore = @{}
+    $script:confirmCalls = 0
+    $script:WincSftpHostKeyProbeHandler = {
+        param($HostName, $Port, $Username, $PscpPath)
+        return [pscustomobject]@{
+            Status       = 'Unknown'
+            Fingerprints = @($liveKey.Display)
+            LiveKeys     = @($liveKey)
+            Output       = ''
+        }
+    }
+    $script:WincSftpHostKeyConfirmHandler = {
+        param($HostName, $Port, $Fingerprints)
+        $script:confirmCalls++
+        if ($HostName -ne 'example.test' -or $Port -ne 22) {
+            throw 'confirm prompt missing host or port'
+        }
+        if (-not ($Fingerprints -contains $liveKey.Display)) {
+            throw 'confirm prompt missing fingerprint'
+        }
+        return $true
+    }
+    $accepted = Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    Assert-Equal 1 $script:confirmCalls 'unknown fingerprint asks for confirmation'
+    Assert-True -Condition (-not $accepted.AcceptHostKeyOnce) 'accepted unknown fingerprint writes store'
+    $storedAfterAccept = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
+    Assert-Equal 1 $storedAfterAccept.Count 'accepted unknown fingerprint is stored'
+    Assert-Equal $liveKey.PuttyValue $storedAfterAccept[0].PuttyValue 'stored value matches confirmed key'
+
+    $script:WincSftpHostKeyMemoryStore = @{}
+    $script:confirmCalls = 0
+    $script:WincSftpHostKeyConfirmHandler = {
+        param($HostName, $Port, $Fingerprints)
+        $script:confirmCalls++
+        return $false
+    }
+    Assert-Throws -Name 'reject unknown fingerprint' -Contains '未确认主机指纹' -MustNotContain $secret -Script {
+        Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    }
+    Assert-Equal 1 $script:confirmCalls 'reject still showed confirmation'
+    $storedAfterReject = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
+    Assert-Equal 0 $storedAfterReject.Count 'reject does not write trust record'
+
+    $script:WincSftpHostKeyMemoryStore = @{
+        'ssh-ed25519@22:example.test' = '0x1,0x2'
+    }
+    $script:confirmCalls = 0
+    $script:WincSftpHostKeyProbeHandler = {
+        param($HostName, $Port, $Username, $PscpPath)
+        $stored = @(Get-WincSftpStoredHostKeys -HostName $HostName -Port $Port)
+        $cmp = Compare-WincSftpHostKeys -StoredKeys $stored -LiveKeys @($liveKey)
+        return [pscustomobject]@{
+            Status       = $cmp
+            Fingerprints = @($liveKey.Display)
+            LiveKeys     = @($liveKey)
+            Output       = ''
+        }
+    }
+    $script:WincSftpHostKeyConfirmHandler = {
+        param($HostName, $Port, $Fingerprints)
+        $script:confirmCalls++
+        return $true
+    }
+    Assert-Throws -Name 'mismatched fingerprint' -Contains '不一致' -MustNotContain $secret -Script {
+        Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    }
+    Assert-Equal 0 $script:confirmCalls 'mismatch does not offer continue'
+    $storedAfterMismatch = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
+    Assert-Equal '0x1,0x2' $storedAfterMismatch[0].PuttyValue 'mismatch leaves saved fingerprint unchanged'
+
+    $script:WincSftpHostKeyMemoryStore = @{
+        'ssh-ed25519@22:example.test' = $liveKey.PuttyValue
+    }
+    $script:confirmCalls = 0
+    $trusted = Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    Assert-Equal 0 $script:confirmCalls 'trusted fingerprint skips confirmation'
+    Assert-True -Condition (-not $trusted.AcceptHostKeyOnce) 'trusted fingerprint continues upload'
 } finally {
     foreach ($dir in $projects) {
         if (Test-Path -LiteralPath $dir) {

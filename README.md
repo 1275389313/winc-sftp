@@ -15,6 +15,8 @@ Winc 第一期 SFTP 右键上传插件。插件目录是 [`plugins/winc-sftp-upl
 
 配置至少需要 `host`、`username`、`password`、`remotePath`。`port` 缺省 22。有 `context` 时，相对路径相对该子目录计算。远程落点是 `remotePath` 加上这段相对路径。
 
+第一次连接时，插件会显示主机、端口和指纹，确认后才写入 PuTTY 信任记录并上传。已保存指纹若与当前主机不一致，会直接拒绝。
+
 更完整的说明见插件内的 [README](plugins/winc-sftp-upload/README.md)。
 
 ## 本地检查

@@ -3,6 +3,14 @@
 
 Set-StrictMode -Version Latest
 
+$hostKeyLib = Join-Path $PSScriptRoot 'HostKey.ps1'
+. $hostKeyLib
+try {
+    Add-Type -AssemblyName System.Numerics -ErrorAction Stop
+} catch {
+    # PowerShell 已加载该程序集时可以继续。
+}
+
 function Get-WincSftpText {
     param([string]$Path)
     $bytes = [System.IO.File]::ReadAllBytes($Path)
@@ -269,11 +277,13 @@ function Find-WincSftpTool {
         return $command.Source
     }
 
-    $defaults = @(
-        (Join-Path ${env:ProgramFiles} "PuTTY\$Name"),
-        (Join-Path ${env:ProgramFiles(x86)} "PuTTY\$Name"),
-        "C:\Program Files\PuTTY\$Name"
-    )
+    $defaults = @("C:\Program Files\PuTTY\$Name")
+    if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles})) {
+        $defaults = @((Join-Path ${env:ProgramFiles} "PuTTY\$Name")) + $defaults
+    }
+    if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles(x86)})) {
+        $defaults += (Join-Path ${env:ProgramFiles(x86)} "PuTTY\$Name")
+    }
     $candidates = @()
     if ($ExtraPaths) { $candidates += $ExtraPaths }
     $candidates += $defaults
@@ -371,7 +381,9 @@ function Invoke-WincSftpProcess {
     param(
         [string]$FilePath,
         [string[]]$ArgumentList,
-        [string]$Password
+        [string]$Password,
+        [int]$TimeoutSeconds = 0,
+        [string]$StandardInput
     )
 
     $quoted = foreach ($arg in $ArgumentList) {
@@ -383,13 +395,28 @@ function Invoke-WincSftpProcess {
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    $start.RedirectStandardInput = -not [string]::IsNullOrEmpty($StandardInput)
     $start.CreateNoWindow = $true
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $start
     [void]$process.Start()
-    $stdout = $process.StandardOutput.ReadToEnd()
-    $stderr = $process.StandardError.ReadToEnd()
-    $process.WaitForExit()
+    if (-not [string]::IsNullOrEmpty($StandardInput)) {
+        $process.StandardInput.Write($StandardInput)
+        $process.StandardInput.Close()
+    }
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    if ($TimeoutSeconds -gt 0) {
+        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
+            try { $process.Kill() } catch { }
+            try { $process.WaitForExit() } catch { }
+            throw '连接服务器超时。'
+        }
+    } else {
+        $process.WaitForExit()
+    }
+    $stdout = $stdoutTask.Result
+    $stderr = $stderrTask.Result
     $combined = (($stdout, $stderr) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) -join [Environment]::NewLine
     return [pscustomobject]@{
         ExitCode = $process.ExitCode
@@ -397,10 +424,17 @@ function Invoke-WincSftpProcess {
     }
 }
 
+function Test-WincSftpHostKeyMismatch {
+    param([string]$Output)
+    if ([string]::IsNullOrWhiteSpace($Output)) { return $false }
+    return $Output -match '(?i)POTENTIAL SECURITY BREACH|does not match the one PuTTY has|host key did not match'
+}
+
 function Test-WincSftpHostKeyFailure {
     param([string]$Output)
     if ([string]::IsNullOrWhiteSpace($Output)) { return $false }
-    return $Output -match '(?i)host key is not cached|host key not in manually configured|POTENTIAL SECURITY BREACH|Host key did not appear|fingerprint'
+    if (Test-WincSftpHostKeyMismatch $Output) { return $true }
+    return $Output -match '(?i)host key is not cached|host key not in manually configured|Host key did not appear|cannot confirm a host key in batch mode'
 }
 
 function Test-WincSftpMissingRemotePath {
@@ -447,7 +481,8 @@ function New-WincSftpRemoteDirectories {
     param(
         $Target,
         [string]$PsftpPath,
-        [string]$PasswordFile
+        [string]$PasswordFile,
+        [switch]$AcceptHostKeyOnce
     )
 
     $parent = Get-WincSftpRemoteParent -RemoteFile $Target.RemotePath
@@ -470,20 +505,32 @@ function New-WincSftpRemoteDirectories {
         [System.IO.File]::WriteAllLines($batch, $lines.ToArray(), $utf8)
 
         $hostTarget = Format-WincSftpHostTarget -Username $Target.Config.Username -HostName $Target.Config.Host
-        $args = @(
-            '-batch',
+        $args = @()
+        if (-not $AcceptHostKeyOnce) {
+            $args += '-batch'
+        }
+        $args += @(
             '-be',
             '-P', [string]$Target.Config.Port,
             '-pwfile', $PasswordFile,
             '-b', $batch,
             $hostTarget
         )
-        $result = Invoke-WincSftpProcess -FilePath $PsftpPath -ArgumentList $args -Password $Target.Config.Password
+        $stdin = $null
+        if ($AcceptHostKeyOnce) { $stdin = "y`n" }
+        $result = Invoke-WincSftpProcess -FilePath $PsftpPath -ArgumentList $args -Password $Target.Config.Password -StandardInput $stdin
+        if (Test-WincSftpHostKeyMismatch $result.Output) {
+            return [pscustomobject]@{
+                Ok = $false
+                HostKeyFailure = $true
+                Output = '主机指纹与 PuTTY 已保存的记录不一致，已拒绝上传。不会改写已保存的指纹。'
+            }
+        }
         if (Test-WincSftpHostKeyFailure $result.Output) {
             return [pscustomobject]@{
                 Ok = $false
                 HostKeyFailure = $true
-                Output = '主机指纹尚未被 PuTTY 信任，或与已保存指纹不一致。插件不会自动接受未知指纹。请先用 PuTTY 或 pscp 连接并确认该主机。'
+                Output = '主机指纹尚未被 PuTTY 信任，已取消上传。'
             }
         }
         return [pscustomobject]@{ Ok = $true; HostKeyFailure = $false; Output = $result.Output }
@@ -496,20 +543,26 @@ function Invoke-WincSftpPscpUpload {
     param(
         $Target,
         [string]$PscpPath,
-        [string]$PasswordFile
+        [string]$PasswordFile,
+        [switch]$AcceptHostKeyOnce
     )
 
     $hostTarget = Format-WincSftpHostTarget -Username $Target.Config.Username -HostName $Target.Config.Host
     $remoteSpec = $hostTarget + ':' + $Target.RemotePath
-    $args = @(
-        '-batch',
+    $args = @()
+    if (-not $AcceptHostKeyOnce) {
+        $args += '-batch'
+    }
+    $args += @(
         '-sftp',
         '-P', [string]$Target.Config.Port,
         '-pwfile', $PasswordFile,
         $Target.LocalFile,
         $remoteSpec
     )
-    return Invoke-WincSftpProcess -FilePath $PscpPath -ArgumentList $args -Password $Target.Config.Password
+    $stdin = $null
+    if ($AcceptHostKeyOnce) { $stdin = "y`n" }
+    return Invoke-WincSftpProcess -FilePath $PscpPath -ArgumentList $args -Password $Target.Config.Password -StandardInput $stdin
 }
 
 function Invoke-WincSftpUpload {
@@ -531,8 +584,10 @@ function Invoke-WincSftpUpload {
 
     $passwordFile = $null
     try {
+        $trust = Assert-WincSftpHostKeyTrusted -HostName $target.Config.Host -Port $target.Config.Port -Username $target.Config.Username -PscpPath $PscpPath
+        $acceptOnce = [bool]$trust.AcceptHostKeyOnce
         $passwordFile = New-WincSftpPasswordFile -Password $target.Config.Password
-        $upload = Invoke-WincSftpPscpUpload -Target $target -PscpPath $PscpPath -PasswordFile $passwordFile
+        $upload = Invoke-WincSftpPscpUpload -Target $target -PscpPath $PscpPath -PasswordFile $passwordFile -AcceptHostKeyOnce:$acceptOnce
         if ($upload.ExitCode -eq 0) {
             return [pscustomobject]@{
                 Ok         = $true
@@ -541,8 +596,11 @@ function Invoke-WincSftpUpload {
             }
         }
 
+        if (Test-WincSftpHostKeyMismatch $upload.Output) {
+            throw '主机指纹与 PuTTY 已保存的记录不一致，已拒绝上传。不会改写已保存的指纹。'
+        }
         if (Test-WincSftpHostKeyFailure $upload.Output) {
-            throw '主机指纹尚未被 PuTTY 信任，或与已保存指纹不一致。插件不会自动接受未知指纹。请先用 PuTTY 或 pscp 连接并确认该主机。'
+            throw '主机指纹尚未被 PuTTY 信任，已取消上传。'
         }
 
         $created = $false
@@ -553,12 +611,12 @@ function Invoke-WincSftpUpload {
             if ([string]::IsNullOrWhiteSpace($PsftpPath) -or -not (Test-Path -LiteralPath $PsftpPath -PathType Leaf)) {
                 throw ('远程父目录可能不存在，并且找不到 psftp.exe，无法创建目录。' + [Environment]::NewLine + $upload.Output)
             }
-            $mkdir = New-WincSftpRemoteDirectories -Target $target -PsftpPath $PsftpPath -PasswordFile $passwordFile
+            $mkdir = New-WincSftpRemoteDirectories -Target $target -PsftpPath $PsftpPath -PasswordFile $passwordFile -AcceptHostKeyOnce:$acceptOnce
             if ($mkdir.HostKeyFailure) {
                 throw $mkdir.Output
             }
             $created = $true
-            $upload = Invoke-WincSftpPscpUpload -Target $target -PscpPath $PscpPath -PasswordFile $passwordFile
+            $upload = Invoke-WincSftpPscpUpload -Target $target -PscpPath $PscpPath -PasswordFile $passwordFile -AcceptHostKeyOnce:$acceptOnce
             if ($upload.ExitCode -eq 0) {
                 return [pscustomobject]@{
                     Ok         = $true
@@ -566,8 +624,11 @@ function Invoke-WincSftpUpload {
                     RemotePath = $target.RemotePath
                 }
             }
+            if (Test-WincSftpHostKeyMismatch $upload.Output) {
+                throw '主机指纹与 PuTTY 已保存的记录不一致，已拒绝上传。不会改写已保存的指纹。'
+            }
             if (Test-WincSftpHostKeyFailure $upload.Output) {
-                throw '主机指纹尚未被 PuTTY 信任，或与已保存指纹不一致。插件不会自动接受未知指纹。请先用 PuTTY 或 pscp 连接并确认该主机。'
+                throw '主机指纹尚未被 PuTTY 信任，已取消上传。'
             }
         }
 
