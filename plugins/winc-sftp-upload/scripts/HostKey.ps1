@@ -5,6 +5,7 @@ Set-StrictMode -Version Latest
 
 $script:WincSftpHostKeyProbeHandler = $null
 $script:WincSftpHostKeyConfirmHandler = $null
+$script:WincSftpHostKeyMismatchConfirmHandler = $null
 $script:WincSftpHostKeyMemoryStore = $null
 $script:WincSftpHostKeyStorePath = $null
 
@@ -110,6 +111,226 @@ function Get-WincSftpSha256Fingerprint {
         $sha.Dispose()
     }
     return ('SHA256:' + [Convert]::ToBase64String($hash).TrimEnd('='))
+}
+
+function ConvertFrom-WincSftpPuTTYHexValue {
+    param([string]$Hex)
+    $text = [string]$Hex
+    $text = $text.Trim()
+    if ($text.StartsWith('0x', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $text = $text.Substring(2)
+    }
+    if ([string]::IsNullOrEmpty($text)) {
+        return [System.Numerics.BigInteger]::Zero
+    }
+    if (($text.Length % 2) -eq 1) {
+        $text = '0' + $text
+    }
+    $bytes = New-Object byte[] ([int]($text.Length / 2))
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        $bytes[$i] = [Convert]::ToByte($text.Substring($i * 2, 2), 16)
+    }
+    return ConvertFrom-WincSftpBigEndianBytes $bytes
+}
+
+function ConvertTo-WincSftpUnsignedBigEndianBytes {
+    param([System.Numerics.BigInteger]$Value)
+    if ($Value.Sign -lt 0) {
+        throw '主机公钥包含无效数值。'
+    }
+    if ($Value.IsZero) {
+        return [byte[]]@(0)
+    }
+    $le = $Value.ToByteArray()
+    $end = $le.Length - 1
+    while ($end -gt 0 -and $le[$end] -eq 0) {
+        $end--
+    }
+    $be = New-Object byte[] ($end + 1)
+    for ($i = 0; $i -le $end; $i++) {
+        $be[$i] = $le[$end - $i]
+    }
+    return $be
+}
+
+function ConvertTo-WincSftpFixedBigEndianBytes {
+    param(
+        [System.Numerics.BigInteger]$Value,
+        [int]$Length
+    )
+    $raw = ConvertTo-WincSftpUnsignedBigEndianBytes $Value
+    if ($Value.IsZero) {
+        $raw = [byte[]]@()
+    }
+    while ($raw.Length -gt $Length -and $raw[0] -eq 0) {
+        $trimmed = New-Object byte[] ($raw.Length - 1)
+        if ($trimmed.Length -gt 0) {
+            [Array]::Copy($raw, 1, $trimmed, 0, $trimmed.Length)
+        }
+        $raw = $trimmed
+    }
+    if ($raw.Length -gt $Length) {
+        throw '主机公钥格式无效。'
+    }
+    $out = New-Object byte[] $Length
+    if ($raw.Length -gt 0) {
+        [Array]::Copy($raw, 0, $out, $Length - $raw.Length, $raw.Length)
+    }
+    return $out
+}
+
+function ConvertTo-WincSftpFixedLittleEndianBytes {
+    param(
+        [System.Numerics.BigInteger]$Value,
+        [int]$Length
+    )
+    $be = ConvertTo-WincSftpFixedBigEndianBytes -Value $Value -Length $Length
+    $le = New-Object byte[] $Length
+    for ($i = 0; $i -lt $Length; $i++) {
+        $le[$i] = $be[$Length - 1 - $i]
+    }
+    return $le
+}
+
+function ConvertTo-WincSftpSshStringBlob {
+    param([byte[]]$Data)
+    if ($null -eq $Data) {
+        $Data = [byte[]]@()
+    }
+    $len = $Data.Length
+    $out = New-Object byte[] (4 + $len)
+    $out[0] = [byte](($len -shr 24) -band 0xFF)
+    $out[1] = [byte](($len -shr 16) -band 0xFF)
+    $out[2] = [byte](($len -shr 8) -band 0xFF)
+    $out[3] = [byte]($len -band 0xFF)
+    if ($len -gt 0) {
+        [Array]::Copy($Data, 0, $out, 4, $len)
+    }
+    return $out
+}
+
+function ConvertTo-WincSftpSshMpintBlob {
+    param([System.Numerics.BigInteger]$Value)
+    if ($Value.Sign -lt 0) {
+        throw '主机公钥包含无效数值。'
+    }
+    if ($Value.IsZero) {
+        return ConvertTo-WincSftpSshStringBlob -Data ([byte[]]@())
+    }
+    $bytes = ConvertTo-WincSftpUnsignedBigEndianBytes $Value
+    if (($bytes[0] -band 0x80) -ne 0) {
+        $padded = New-Object byte[] ($bytes.Length + 1)
+        [Array]::Copy($bytes, 0, $padded, 1, $bytes.Length)
+        $bytes = $padded
+    }
+    return ConvertTo-WincSftpSshStringBlob -Data $bytes
+}
+
+function Join-WincSftpByteArrays {
+    param([byte[][]]$Parts)
+    $total = 0
+    foreach ($part in $Parts) {
+        if ($null -ne $part) {
+            $total += $part.Length
+        }
+    }
+    $out = New-Object byte[] $total
+    $offset = 0
+    foreach ($part in $Parts) {
+        if ($null -ne $part -and $part.Length -gt 0) {
+            [Array]::Copy($part, 0, $out, $offset, $part.Length)
+            $offset += $part.Length
+        }
+    }
+    return $out
+}
+
+function Get-WincSftpEcdsaCoordLength {
+    param([string]$Curve)
+    switch ($Curve) {
+        'nistp256' { return 32 }
+        'nistp384' { return 48 }
+        'nistp521' { return 66 }
+        default { throw '暂不支持这种主机公钥曲线参数。' }
+    }
+}
+
+function ConvertFrom-WincSftpStoredHostKey {
+    param(
+        [string]$PuttyType,
+        [string]$PuttyValue
+    )
+
+    $sshType = $PuttyType
+    if ($PuttyType -eq 'rsa2') { $sshType = 'ssh-rsa' }
+    if ($PuttyType -eq 'dss') { $sshType = 'ssh-dss' }
+
+    $parts = @(([string]$PuttyValue).Split(','))
+    $blob = $null
+
+    if ($sshType -eq 'ssh-rsa') {
+        if ($parts.Count -lt 2) { throw '主机公钥格式无效。' }
+        $e = ConvertFrom-WincSftpPuTTYHexValue $parts[0]
+        $n = ConvertFrom-WincSftpPuTTYHexValue $parts[1]
+        $blob = Join-WincSftpByteArrays -Parts @(
+            (ConvertTo-WincSftpSshStringBlob -Data ([System.Text.Encoding]::ASCII.GetBytes('ssh-rsa'))),
+            (ConvertTo-WincSftpSshMpintBlob -Value $e),
+            (ConvertTo-WincSftpSshMpintBlob -Value $n)
+        )
+    } elseif ($sshType -eq 'ssh-dss') {
+        if ($parts.Count -lt 4) { throw '主机公钥格式无效。' }
+        $blob = ConvertTo-WincSftpSshStringBlob -Data ([System.Text.Encoding]::ASCII.GetBytes('ssh-dss'))
+        foreach ($part in $parts[0..3]) {
+            $blob = Join-WincSftpByteArrays -Parts @(
+                $blob,
+                (ConvertTo-WincSftpSshMpintBlob -Value (ConvertFrom-WincSftpPuTTYHexValue $part))
+            )
+        }
+    } elseif ($sshType -like 'ecdsa-sha2-*') {
+        if ($parts.Count -lt 3) { throw '主机公钥格式无效。' }
+        $curve = $parts[0]
+        $coordLen = Get-WincSftpEcdsaCoordLength -Curve $curve
+        $xBytes = ConvertTo-WincSftpFixedBigEndianBytes -Value (ConvertFrom-WincSftpPuTTYHexValue $parts[1]) -Length $coordLen
+        $yBytes = ConvertTo-WincSftpFixedBigEndianBytes -Value (ConvertFrom-WincSftpPuTTYHexValue $parts[2]) -Length $coordLen
+        $point = New-Object byte[] (1 + $coordLen + $coordLen)
+        $point[0] = 4
+        [Array]::Copy($xBytes, 0, $point, 1, $coordLen)
+        [Array]::Copy($yBytes, 0, $point, 1 + $coordLen, $coordLen)
+        $blob = Join-WincSftpByteArrays -Parts @(
+            (ConvertTo-WincSftpSshStringBlob -Data ([System.Text.Encoding]::ASCII.GetBytes($sshType))),
+            (ConvertTo-WincSftpSshStringBlob -Data ([System.Text.Encoding]::ASCII.GetBytes($curve))),
+            (ConvertTo-WincSftpSshStringBlob -Data $point)
+        )
+    } elseif ($sshType -eq 'ssh-ed25519' -or $sshType -eq 'ssh-ed448') {
+        if ($parts.Count -lt 2) { throw '主机公钥格式无效。' }
+        $x = ConvertFrom-WincSftpPuTTYHexValue $parts[0]
+        $y = ConvertFrom-WincSftpPuTTYHexValue $parts[1]
+        $keyLen = 32
+        $signBitIndex = 31
+        if ($sshType -eq 'ssh-ed448') {
+            $keyLen = 57
+            $signBitIndex = 56
+        }
+        $keyBytes = ConvertTo-WincSftpFixedLittleEndianBytes -Value $y -Length $keyLen
+        if ([int]($x % 2) -eq 1) {
+            $keyBytes[$signBitIndex] = [byte]($keyBytes[$signBitIndex] -bor 0x80)
+        }
+        $blob = Join-WincSftpByteArrays -Parts @(
+            (ConvertTo-WincSftpSshStringBlob -Data ([System.Text.Encoding]::ASCII.GetBytes($sshType))),
+            (ConvertTo-WincSftpSshStringBlob -Data $keyBytes)
+        )
+    } else {
+        throw ('暂不支持的主机公钥类型：' + $PuttyType)
+    }
+
+    $fingerprint = Get-WincSftpSha256Fingerprint -Blob $blob
+    return [pscustomobject]@{
+        SshType     = $sshType
+        PuttyType   = $PuttyType
+        PuttyValue  = $PuttyValue
+        Fingerprint = $fingerprint
+        Display     = ($sshType + ' ' + $fingerprint)
+    }
 }
 
 function Get-WincSftpModInverse {
@@ -424,6 +645,33 @@ function Save-WincSftpStoredHostKey {
     New-ItemProperty -LiteralPath $regPath -Name $name -Value $PuttyValue -PropertyType String -Force | Out-Null
 }
 
+function Remove-WincSftpStoredHostKey {
+    param(
+        [string]$HostName,
+        [int]$Port,
+        [string]$PuttyType
+    )
+
+    $name = Get-WincSftpHostKeyStoreId -KeyType $PuttyType -Port $Port -HostName $HostName
+    $map = Get-WincSftpHostKeyStoreMap
+    if ($null -ne $map) {
+        if ($map.ContainsKey($name)) {
+            $map.Remove($name)
+            Save-WincSftpHostKeyStoreMap -Map $map
+        }
+        return
+    }
+
+    if (-not (Test-WincSftpWindowsRegistryAvailable)) {
+        throw '当前环境无法写入 PuTTY 主机指纹信任记录。'
+    }
+
+    $regPath = 'HKCU:\Software\SimonTatham\PuTTY\SshHostKeys'
+    if (Test-Path -LiteralPath $regPath) {
+        Remove-ItemProperty -LiteralPath $regPath -Name $name -ErrorAction SilentlyContinue
+    }
+}
+
 function ConvertFrom-WincSftpPscpHostKeyOutput {
     param([string]$Output)
 
@@ -515,6 +763,43 @@ function Get-WincSftpLiveHostKeysFromKeyscan {
     return @(ConvertFrom-WincSftpKeyscanOutput -Output $result.Output -HostName $HostName -Port $Port)
 }
 
+function Get-WincSftpStoredHostKeyDisplays {
+    param($StoredKeys)
+    $displays = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @($StoredKeys)) {
+        if ($null -eq $item) { continue }
+        $puttyType = [string]$item.PuttyType
+        $puttyValue = [string]$item.PuttyValue
+        try {
+            $converted = ConvertFrom-WincSftpStoredHostKey -PuttyType $puttyType -PuttyValue $puttyValue
+            [void]$displays.Add([string]$converted.Display)
+        } catch {
+            if ([string]::IsNullOrWhiteSpace($puttyType) -and [string]::IsNullOrWhiteSpace($puttyValue)) {
+                continue
+            }
+            [void]$displays.Add(($puttyType + ' ' + $puttyValue).Trim())
+        }
+    }
+    return $displays.ToArray()
+}
+
+function Format-WincSftpHostKeyLines {
+    param(
+        [string]$Title,
+        [string[]]$Items
+    )
+    $lines = New-Object System.Collections.Generic.List[string]
+    [void]$lines.Add($Title)
+    if ($Items -and $Items.Count -gt 0) {
+        foreach ($item in $Items) {
+            [void]$lines.Add('  ' + $item)
+        }
+    } else {
+        [void]$lines.Add('  （未能解析指纹文本，请取消并核对服务器。）')
+    }
+    return $lines.ToArray()
+}
+
 function Format-WincSftpHostKeyPrompt {
     param(
         [string]$HostName,
@@ -526,18 +811,130 @@ function Format-WincSftpHostKeyPrompt {
     [void]$lines.Add('')
     [void]$lines.Add('主机：' + $HostName)
     [void]$lines.Add('端口：' + $Port)
-    [void]$lines.Add('指纹：')
-    if ($Fingerprints -and $Fingerprints.Count -gt 0) {
-        foreach ($fp in $Fingerprints) {
-            [void]$lines.Add('  ' + $fp)
-        }
-    } else {
-        [void]$lines.Add('  （未能解析指纹文本，请取消并核对服务器。）')
+    foreach ($line in @(Format-WincSftpHostKeyLines -Title '指纹：' -Items $Fingerprints)) {
+        [void]$lines.Add($line)
     }
     [void]$lines.Add('')
     [void]$lines.Add('请核对这些信息。确认后才会写入 PuTTY 的信任记录并继续上传。')
     [void]$lines.Add('关闭此窗口或选择取消，都不会保存指纹。')
     return ($lines -join [Environment]::NewLine)
+}
+
+function Format-WincSftpChangedHostKeyPrompt {
+    param(
+        [string]$HostName,
+        [int]$Port,
+        [string[]]$SavedFingerprints,
+        [string[]]$CurrentFingerprints
+    )
+    $lines = New-Object System.Collections.Generic.List[string]
+    [void]$lines.Add('该服务器的主机指纹与 PuTTY 已保存的记录不一致。')
+    [void]$lines.Add('')
+    [void]$lines.Add('主机：' + $HostName)
+    [void]$lines.Add('端口：' + $Port)
+    foreach ($line in @(Format-WincSftpHostKeyLines -Title '已保存指纹：' -Items $SavedFingerprints)) {
+        [void]$lines.Add($line)
+    }
+    foreach ($line in @(Format-WincSftpHostKeyLines -Title '当前指纹：' -Items $CurrentFingerprints)) {
+        [void]$lines.Add($line)
+    }
+    [void]$lines.Add('')
+    [void]$lines.Add('请核对这些信息。确认替换后，才会改写 PuTTY 的信任记录并继续上传。')
+    [void]$lines.Add('关闭此窗口或选择取消，都不会改写已保存的指纹。')
+    return ($lines -join [Environment]::NewLine)
+}
+
+function Show-WincSftpHostKeyDialog {
+    param(
+        [string]$Title,
+        [string]$Message,
+        [string]$OkText,
+        [int]$Width = 620,
+        [int]$Height = 360
+    )
+
+    $isWindows = $false
+    try {
+        $isWindows = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)
+    } catch {
+        $isWindows = ($env:OS -eq 'Windows_NT')
+    }
+    if (-not $isWindows) {
+        throw '当前环境无法显示主机指纹确认窗口。'
+    }
+
+    $code = {
+        param($DialogTitle, $Text, $AcceptText, $DialogWidth, $DialogHeight)
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        $form = New-Object System.Windows.Forms.Form
+        $form.Text = $DialogTitle
+        $form.StartPosition = 'CenterScreen'
+        $form.FormBorderStyle = 'FixedDialog'
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $false
+        $form.ShowInTaskbar = $true
+        $form.TopMost = $true
+        $form.Width = $DialogWidth
+        $form.Height = $DialogHeight
+        $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+
+        $box = New-Object System.Windows.Forms.TextBox
+        $box.Multiline = $true
+        $box.ReadOnly = $true
+        $box.ScrollBars = 'Vertical'
+        $box.BorderStyle = 'None'
+        $box.BackColor = $form.BackColor
+        $box.Left = 16
+        $box.Top = 16
+        $box.Width = [Math]::Max(200, $DialogWidth - 50)
+        $box.Height = [Math]::Max(160, $DialogHeight - 120)
+        $box.Text = $Text
+        $form.Controls.Add($box)
+
+        $ok = New-Object System.Windows.Forms.Button
+        $ok.Text = $AcceptText
+        $ok.Left = $DialogWidth - 290
+        $ok.Top = $DialogHeight - 90
+        $ok.Width = 120
+        $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $form.AcceptButton = $ok
+        $form.Controls.Add($ok)
+
+        $cancel = New-Object System.Windows.Forms.Button
+        $cancel.Text = '取消'
+        $cancel.Left = $DialogWidth - 154
+        $cancel.Top = $DialogHeight - 90
+        $cancel.Width = 120
+        $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $form.CancelButton = $cancel
+        $form.Controls.Add($cancel)
+
+        $result = $form.ShowDialog()
+        $form.Dispose()
+        return ($result -eq [System.Windows.Forms.DialogResult]::OK)
+    }
+
+    if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -eq 'STA') {
+        return [bool](& $code $Title $Message $OkText $Width $Height)
+    }
+
+    $runspace = [runspacefactory]::CreateRunspace()
+    $runspace.ApartmentState = 'STA'
+    $runspace.Open()
+    try {
+        $ps = [powershell]::Create()
+        $ps.Runspace = $runspace
+        [void]$ps.AddScript($code).AddArgument($Title).AddArgument($Message).AddArgument($OkText).AddArgument($Width).AddArgument($Height)
+        $output = $ps.Invoke()
+        if ($ps.HadErrors) {
+            throw '无法显示主机指纹确认窗口。'
+        }
+        return [bool]($output | Select-Object -Last 1)
+    } finally {
+        $runspace.Close()
+        $runspace.Dispose()
+    }
 }
 
 function Confirm-WincSftpUnknownHostKey {
@@ -552,88 +949,23 @@ function Confirm-WincSftpUnknownHostKey {
     }
 
     $message = Format-WincSftpHostKeyPrompt -HostName $HostName -Port $Port -Fingerprints $Fingerprints
-    $isWindows = $false
-    try {
-        $isWindows = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)
-    } catch {
-        $isWindows = ($env:OS -eq 'Windows_NT')
-    }
-    if (-not $isWindows) {
-        throw '当前环境无法显示主机指纹确认窗口。'
-    }
+    return Show-WincSftpHostKeyDialog -Title '确认主机指纹' -Message $message -OkText '信任并上传' -Width 620 -Height 360
+}
 
-    $code = {
-        param($Text)
-        Add-Type -AssemblyName System.Windows.Forms
-        Add-Type -AssemblyName System.Drawing
-        $form = New-Object System.Windows.Forms.Form
-        $form.Text = '确认主机指纹'
-        $form.StartPosition = 'CenterScreen'
-        $form.FormBorderStyle = 'FixedDialog'
-        $form.MaximizeBox = $false
-        $form.MinimizeBox = $false
-        $form.ShowInTaskbar = $true
-        $form.TopMost = $true
-        $form.Width = 620
-        $form.Height = 360
-        $form.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9)
+function Confirm-WincSftpChangedHostKey {
+    param(
+        [string]$HostName,
+        [int]$Port,
+        [string[]]$SavedFingerprints,
+        [string[]]$CurrentFingerprints
+    )
 
-        $box = New-Object System.Windows.Forms.TextBox
-        $box.Multiline = $true
-        $box.ReadOnly = $true
-        $box.ScrollBars = 'Vertical'
-        $box.BorderStyle = 'None'
-        $box.BackColor = $form.BackColor
-        $box.Left = 16
-        $box.Top = 16
-        $box.Width = 570
-        $box.Height = 240
-        $box.Text = $Text
-        $form.Controls.Add($box)
-
-        $ok = New-Object System.Windows.Forms.Button
-        $ok.Text = '信任并上传'
-        $ok.Left = 330
-        $ok.Top = 270
-        $ok.Width = 120
-        $ok.DialogResult = [System.Windows.Forms.DialogResult]::OK
-        $form.AcceptButton = $ok
-        $form.Controls.Add($ok)
-
-        $cancel = New-Object System.Windows.Forms.Button
-        $cancel.Text = '取消'
-        $cancel.Left = 466
-        $cancel.Top = 270
-        $cancel.Width = 120
-        $cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
-        $form.CancelButton = $cancel
-        $form.Controls.Add($cancel)
-
-        $result = $form.ShowDialog()
-        $form.Dispose()
-        return ($result -eq [System.Windows.Forms.DialogResult]::OK)
+    if ($null -ne $script:WincSftpHostKeyMismatchConfirmHandler) {
+        return [bool](& $script:WincSftpHostKeyMismatchConfirmHandler $HostName $Port $SavedFingerprints $CurrentFingerprints)
     }
 
-    if ([System.Threading.Thread]::CurrentThread.GetApartmentState() -eq 'STA') {
-        return [bool](& $code $message)
-    }
-
-    $runspace = [runspacefactory]::CreateRunspace()
-    $runspace.ApartmentState = 'STA'
-    $runspace.Open()
-    try {
-        $ps = [powershell]::Create()
-        $ps.Runspace = $runspace
-        [void]$ps.AddScript($code).AddArgument($message)
-        $output = $ps.Invoke()
-        if ($ps.HadErrors) {
-            throw '无法显示主机指纹确认窗口。'
-        }
-        return [bool]($output | Select-Object -Last 1)
-    } finally {
-        $runspace.Close()
-        $runspace.Dispose()
-    }
+    $message = Format-WincSftpChangedHostKeyPrompt -HostName $HostName -Port $Port -SavedFingerprints $SavedFingerprints -CurrentFingerprints $CurrentFingerprints
+    return Show-WincSftpHostKeyDialog -Title '主机指纹不一致' -Message $message -OkText '替换并上传' -Width 680 -Height 480
 }
 
 function Compare-WincSftpHostKeys {
@@ -719,17 +1051,52 @@ function Assert-WincSftpHostKeyTrusted {
         $fingerprints = @($probe.Fingerprints)
     }
 
-    if ($status -eq 'Mismatch') {
-        $detail = '主机指纹与 PuTTY 已保存的记录不一致，已拒绝上传。不会改写已保存的指纹。'
-        $detail += [Environment]::NewLine + '主机：' + $HostName + '  端口：' + $Port
-        if ($fingerprints.Count -gt 0) {
-            $detail += [Environment]::NewLine + '当前指纹：' + ($fingerprints -join '；')
-        }
-        throw $detail
-    }
-
     if ($status -eq 'Trusted') {
         return [pscustomobject]@{ AcceptHostKeyOnce = $false }
+    }
+
+    if ($status -eq 'Mismatch') {
+        $stored = @(Get-WincSftpStoredHostKeys -HostName $HostName -Port $Port)
+        $savedFingerprints = @(Get-WincSftpStoredHostKeyDisplays -StoredKeys $stored)
+        $currentFingerprints = $fingerprints
+        if ($currentFingerprints.Count -eq 0 -and $probe.PSObject.Properties['LiveKeys'] -and $probe.LiveKeys) {
+            $currentFingerprints = @($probe.LiveKeys | ForEach-Object { $_.Display })
+        }
+
+        # 确认前不得改写已保存指纹。
+        $accepted = Confirm-WincSftpChangedHostKey -HostName $HostName -Port $Port -SavedFingerprints $savedFingerprints -CurrentFingerprints $currentFingerprints
+        if (-not $accepted) {
+            throw '未确认替换主机指纹，已取消上传。已保存的指纹保持不变。'
+        }
+
+        $liveKeys = @()
+        if ($probe.PSObject.Properties['LiveKeys'] -and $probe.LiveKeys) {
+            $liveKeys = @($probe.LiveKeys)
+        }
+        if ($liveKeys.Count -eq 0) {
+            $liveKeys = @(Get-WincSftpLiveHostKeysFromKeyscan -HostName $HostName -Port $Port)
+        }
+
+        $wroteTypes = @{}
+        $wrote = $false
+        foreach ($key in $liveKeys) {
+            if ($key.PuttyType -and $key.PuttyValue) {
+                Save-WincSftpStoredHostKey -HostName $HostName -Port $Port -PuttyType $key.PuttyType -PuttyValue $key.PuttyValue
+                $wroteTypes[[string]$key.PuttyType] = $true
+                $wrote = $true
+            }
+        }
+        if ($wrote) {
+            foreach ($old in $stored) {
+                if ($old.PuttyType -and -not $wroteTypes.ContainsKey([string]$old.PuttyType)) {
+                    Remove-WincSftpStoredHostKey -HostName $HostName -Port $Port -PuttyType $old.PuttyType
+                }
+            }
+            return [pscustomobject]@{ AcceptHostKeyOnce = $false }
+        }
+
+        # 没法直接写入注册表时，交给随后的 pscp 在用户已确认替换后保存指纹。
+        return [pscustomobject]@{ AcceptHostKeyOnce = $true }
     }
 
     if ($status -ne 'Unknown') {

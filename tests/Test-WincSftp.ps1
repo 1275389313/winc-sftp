@@ -332,10 +332,23 @@ The server's host key does not match the one PuTTY has cached for this server
     $storedAfterReject = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
     Assert-Equal 0 $storedAfterReject.Count 'reject does not write trust record'
 
+    $savedRsa = ConvertFrom-WincSftpStoredHostKey -PuttyType $rsaConverted.PuttyType -PuttyValue $rsaConverted.PuttyValue
+    Assert-Equal $rsaConverted.Fingerprint $savedRsa.Fingerprint 'stored rsa fingerprint matches live conversion'
+    $savedEd = ConvertFrom-WincSftpStoredHostKey -PuttyType $converted.PuttyType -PuttyValue $converted.PuttyValue
+    Assert-Equal $converted.Fingerprint $savedEd.Fingerprint 'stored ed25519 fingerprint matches live conversion'
+    $savedEcdsa = ConvertFrom-WincSftpStoredHostKey -PuttyType $ecdsaConverted.PuttyType -PuttyValue $ecdsaConverted.PuttyValue
+    Assert-Equal $ecdsaConverted.Fingerprint $savedEcdsa.Fingerprint 'stored ecdsa fingerprint matches live conversion'
+    $changedPrompt = Format-WincSftpChangedHostKeyPrompt -HostName 'example.test' -Port 22 -SavedFingerprints @($savedRsa.Display) -CurrentFingerprints @($liveKey.Display)
+    Assert-True -Condition ($changedPrompt.Contains('主机：example.test')) 'mismatch prompt shows host'
+    Assert-True -Condition ($changedPrompt.Contains('端口：22')) 'mismatch prompt shows port'
+    Assert-True -Condition ($changedPrompt.Contains($savedRsa.Display)) 'mismatch prompt shows saved fingerprint'
+    Assert-True -Condition ($changedPrompt.Contains($liveKey.Display)) 'mismatch prompt shows current fingerprint'
+
     $script:WincSftpHostKeyMemoryStore = @{
-        'ssh-ed25519@22:example.test' = '0x1,0x2'
+        'rsa2@22:example.test' = $rsaConverted.PuttyValue
     }
     $script:confirmCalls = 0
+    $script:mismatchConfirmCalls = 0
     $script:WincSftpHostKeyProbeHandler = {
         param($HostName, $Port, $Username, $PscpPath)
         $stored = @(Get-WincSftpStoredHostKeys -HostName $HostName -Port $Port)
@@ -352,19 +365,60 @@ The server's host key does not match the one PuTTY has cached for this server
         $script:confirmCalls++
         return $true
     }
-    Assert-Throws -Name 'mismatched fingerprint' -Contains '不一致' -MustNotContain $secret -Script {
+    $script:WincSftpHostKeyMismatchConfirmHandler = {
+        param($HostName, $Port, $SavedFingerprints, $CurrentFingerprints)
+        $script:mismatchConfirmCalls++
+        if ($HostName -ne 'example.test' -or $Port -ne 22) {
+            throw 'mismatch prompt missing host or port'
+        }
+        if (-not ($SavedFingerprints -contains $savedRsa.Display)) {
+            throw 'mismatch prompt missing saved fingerprint'
+        }
+        if (-not ($CurrentFingerprints -contains $liveKey.Display)) {
+            throw 'mismatch prompt missing current fingerprint'
+        }
+        $during = @(Get-WincSftpStoredHostKeys -HostName $HostName -Port $Port)
+        if ($during.Count -ne 1 -or $during[0].PuttyValue -ne $rsaConverted.PuttyValue) {
+            throw 'saved fingerprint changed before user confirmation'
+        }
+        return $false
+    }
+    Assert-Throws -Name 'reject mismatched fingerprint' -Contains '未确认替换主机指纹' -MustNotContain $secret -Script {
         Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
     }
-    Assert-Equal 0 $script:confirmCalls 'mismatch does not offer continue'
-    $storedAfterMismatch = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
-    Assert-Equal '0x1,0x2' $storedAfterMismatch[0].PuttyValue 'mismatch leaves saved fingerprint unchanged'
+    Assert-Equal 0 $script:confirmCalls 'mismatch does not use unknown fingerprint dialog'
+    Assert-Equal 1 $script:mismatchConfirmCalls 'mismatch asks for confirmation'
+    $storedAfterRejectMismatch = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
+    Assert-Equal 1 $storedAfterRejectMismatch.Count 'reject mismatch keeps one saved key'
+    Assert-Equal 'rsa2' $storedAfterRejectMismatch[0].PuttyType 'reject mismatch keeps saved key type'
+    Assert-Equal $rsaConverted.PuttyValue $storedAfterRejectMismatch[0].PuttyValue 'reject mismatch leaves saved fingerprint unchanged'
+
+    $script:mismatchConfirmCalls = 0
+    $script:WincSftpHostKeyMismatchConfirmHandler = {
+        param($HostName, $Port, $SavedFingerprints, $CurrentFingerprints)
+        $script:mismatchConfirmCalls++
+        $during = @(Get-WincSftpStoredHostKeys -HostName $HostName -Port $Port)
+        if ($during.Count -ne 1 -or $during[0].PuttyValue -ne $rsaConverted.PuttyValue) {
+            throw 'saved fingerprint changed before user confirmation'
+        }
+        return $true
+    }
+    $replaced = Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
+    Assert-Equal 1 $script:mismatchConfirmCalls 'accept mismatch asks for confirmation'
+    Assert-True -Condition (-not $replaced.AcceptHostKeyOnce) 'accepted mismatch writes store'
+    $storedAfterReplace = @(Get-WincSftpStoredHostKeys -HostName 'example.test' -Port 22)
+    Assert-Equal 1 $storedAfterReplace.Count 'accepted mismatch replaces saved keys'
+    Assert-Equal 'ssh-ed25519' $storedAfterReplace[0].PuttyType 'accepted mismatch stores current key type'
+    Assert-Equal $liveKey.PuttyValue $storedAfterReplace[0].PuttyValue 'accepted mismatch stores current fingerprint'
 
     $script:WincSftpHostKeyMemoryStore = @{
         'ssh-ed25519@22:example.test' = $liveKey.PuttyValue
     }
     $script:confirmCalls = 0
+    $script:mismatchConfirmCalls = 0
     $trusted = Assert-WincSftpHostKeyTrusted -HostName 'example.test' -Port 22 -Username 'demo' -PscpPath 'pscp.exe'
     Assert-Equal 0 $script:confirmCalls 'trusted fingerprint skips confirmation'
+    Assert-Equal 0 $script:mismatchConfirmCalls 'trusted fingerprint skips mismatch confirmation'
     Assert-True -Condition (-not $trusted.AcceptHostKeyOnce) 'trusted fingerprint continues upload'
 } finally {
     foreach ($dir in $projects) {

@@ -9,7 +9,7 @@ Winc 第一期 SFTP 右键上传插件。插件目录是 [`plugins/winc-sftp-upl
 3. 开发时选择「加载开发插件」，指向 `plugins/winc-sftp-upload`。也可以选择该插件目录，或用 `winc plugin pack plugins/winc-sftp-upload` 打成 ZIP 再安装。
 4. 启用插件，批准启动 `powershell`、`pscp`、`psftp`。
 
-若你已经加载过开发插件，先重新拉取本仓库，再在 Winc 里重新加载该开发插件。仍看到旧脚本时，移除后再加载同一目录。插件脚本现为带 BOM 的 UTF-8，这样 Windows PowerShell 5.1 能按 UTF-8 解析中文。
+若你已经加载过开发插件，先重新拉取本仓库，再在 Winc 里重新加载该开发插件。仍看到旧脚本时，移除后再加载同一目录。插件脚本现为带 BOM 的 UTF-8，这样 Windows PowerShell 5.1 能按 UTF-8 解析中文。这次更新后，指纹不一致时会先询问是否替换，不会再直接拒绝。
 
 ## 怎么用
 
@@ -17,7 +17,7 @@ Winc 第一期 SFTP 右键上传插件。插件目录是 [`plugins/winc-sftp-upl
 
 配置至少需要 `host`、`username`、`password`、`remotePath`。`port` 缺省 22。有 `context` 时，相对路径相对该子目录计算。远程落点是 `remotePath` 加上这段相对路径。
 
-第一次连接时，插件会显示主机、端口和指纹，确认后才写入 PuTTY 信任记录并上传。已保存指纹若与当前主机不一致，会直接拒绝。
+第一次连接时，插件会显示主机、端口和指纹，确认后才写入 PuTTY 信任记录并上传。已保存指纹若与当前主机不一致，会弹出确认窗口，同时显示主机、端口、已保存指纹和当前指纹。确认替换后才改写记录并继续上传；取消或关闭则失败，已保存指纹保持不变。
 
 更完整的说明见插件内的 [README](plugins/winc-sftp-upload/README.md)。
 
