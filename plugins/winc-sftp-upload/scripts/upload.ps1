@@ -5,7 +5,11 @@
     [Parameter(Mandatory = $true)]
     [string]$FilePath,
 
-    [switch]$ResolveOnly
+    [switch]$ResolveOnly,
+
+    [switch]$Folder,
+
+    [switch]$OnSave
 )
 
 $ErrorActionPreference = 'Stop'
@@ -55,13 +59,38 @@ trap {
 }
 
 try {
+    if ($OnSave -and $Folder) {
+        throw '保存后上传不能同时按文件夹处理。'
+    }
+
+    if ($OnSave) {
+        $state = Read-WincSftpUploadOnSave -ProjectRoot $ProjectRoot
+        if (-not $state.Enabled) {
+            exit 0
+        }
+    }
+
     if ($ResolveOnly) {
-        $target = Resolve-WincSftpUploadTarget -ProjectRoot $ProjectRoot -FilePath $FilePath
+        if ($Folder) {
+            $target = Resolve-WincSftpFolderTarget -ProjectRoot $ProjectRoot -FolderPath $FilePath
+        } else {
+            $target = Resolve-WincSftpUploadTarget -ProjectRoot $ProjectRoot -FilePath $FilePath
+        }
         Write-Output $target.RemotePath
         exit 0
     }
 
-    $result = Invoke-WincSftpUpload -ProjectRoot $ProjectRoot -FilePath $FilePath
+    if ($OnSave) {
+        $result = Invoke-WincSftpUploadOnSave -ProjectRoot $ProjectRoot -FilePath $FilePath
+        if ($result.Skipped) {
+            exit 0
+        }
+    } elseif ($Folder) {
+        $result = Invoke-WincSftpFolderUpload -ProjectRoot $ProjectRoot -FolderPath $FilePath
+    } else {
+        $result = Invoke-WincSftpUpload -ProjectRoot $ProjectRoot -FilePath $FilePath
+    }
+
     if (-not $result.Ok) {
         Write-WincSftpFailure '上传失败。'
     }

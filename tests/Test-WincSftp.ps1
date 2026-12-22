@@ -692,6 +692,278 @@ The server's host key does not match the one PuTTY has cached for this server
 
     $script:WincSftpHostKeyLiveFetchHandler = $null
 
+    $manifestPath = Join-Path $root 'plugins\winc-sftp-upload\plugin.json'
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Equal '0.1.7' $manifest.version 'plugin version is 0.1.7'
+    $folderCommand = @($manifest.contributes.commands | Where-Object { $_.id -eq 'upload-folder' })
+    $saveCommand = @($manifest.contributes.commands | Where-Object { $_.id -eq 'upload-on-save' })
+    Assert-Equal 1 $folderCommand.Count 'plugin declares folder upload command'
+    Assert-Equal 1 $saveCommand.Count 'plugin declares upload on save command'
+    Assert-True -Condition ($folderCommand[0].args -contains '-Folder') 'folder command passes Folder switch'
+    Assert-True -Condition ($folderCommand[0].args -contains '${file:path}') 'folder command uses clicked folder path'
+    Assert-True -Condition (-not ($folderCommand[0].args -contains '${files:paths}')) 'folder command does not require multi-select'
+    Assert-Equal 'all' $folderCommand[0].save 'folder upload saves open files first'
+    $folderMenu = @($manifest.contributes.menus | Where-Object { $_.command -eq 'upload-folder' })
+    Assert-Equal 1 $folderMenu.Count 'plugin declares folder menu'
+    Assert-True -Condition (@($folderMenu[0].where) -contains 'folder') 'folder menu is on folder right-click'
+    Assert-True -Condition ($saveCommand[0].args -contains '-OnSave') 'save command passes OnSave switch'
+    Assert-Equal 'background' $saveCommand[0].in 'save command runs in background'
+    Assert-Equal 'notify' $saveCommand[0].output 'save command notifies output'
+    Assert-True -Condition (-not $saveCommand[0].PSObject.Properties['confirm']) 'save command has no confirm dialog'
+    Assert-True -Condition (@($saveCommand[0].runOnSave.projectFiles) -contains '.vscode/sftp.json') 'save command runs only when sftp.json exists'
+
+    $folderProject = New-TestProject
+    [void]$projects.Add($folderProject)
+    New-Item -ItemType Directory -Path (Join-Path $folderProject 'src\nested') | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $folderProject 'src\empty') | Out-Null
+    Set-Content -LiteralPath (Join-Path $folderProject 'src\nested\b.txt') -Value 'nested' -Encoding ASCII
+    Write-TestConfig $folderProject @"
+{
+  "host": "example.test",
+  "username": "demo",
+  "password": "$secret",
+  "remotePath": "/var/www/site"
+}
+"@
+    $folderMapped = Resolve-WincSftpFolderTarget -ProjectRoot $folderProject -FolderPath (Join-Path $folderProject 'src')
+    Assert-Equal '/var/www/site/src' $folderMapped.RemotePath 'folder map keeps directory name'
+    Assert-Equal 'src' $folderMapped.Relative 'folder relative path'
+    $nestedMapped = Resolve-WincSftpUploadTarget -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\nested\b.txt')
+    Assert-Equal '/var/www/site/src/nested/b.txt' $nestedMapped.RemotePath 'nested file keeps hierarchy'
+    $rootMapped = Resolve-WincSftpFolderTarget -ProjectRoot $folderProject -FolderPath $folderProject
+    Assert-Equal '/var/www/site' $rootMapped.RemotePath 'project root folder maps to remotePath'
+    Assert-Equal '' $rootMapped.Relative 'project root folder relative path is empty'
+    Assert-Throws -Name 'file command still rejects folder' -Contains '文件夹' -MustNotContain $secret -Script {
+        Resolve-WincSftpUploadTarget -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src')
+    }
+    Assert-Throws -Name 'folder command rejects file' -Contains '文件夹' -MustNotContain $secret -Script {
+        Resolve-WincSftpFolderTarget -ProjectRoot $folderProject -FolderPath (Join-Path $folderProject 'src\a.txt')
+    }
+
+    $outside = Join-Path ([System.IO.Path]::GetTempPath()) ('winc-sftp-outside-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $outside | Out-Null
+    [void]$projects.Add($outside)
+    Assert-Throws -Name 'folder outside project rejected' -Contains '基准目录' -MustNotContain $secret -Script {
+        Resolve-WincSftpFolderTarget -ProjectRoot $folderProject -FolderPath $outside
+    }
+
+    Write-TestConfig $folderProject @"
+{
+  "host": "example.test",
+  "username": "demo",
+  "password": "$secret",
+  "remotePath": "/var/www/site",
+  "context": "src"
+}
+"@
+    $contextFolder = Resolve-WincSftpFolderTarget -ProjectRoot $folderProject -FolderPath (Join-Path $folderProject 'src\nested')
+    Assert-Equal '/var/www/site/nested' $contextFolder.RemotePath 'folder map with context'
+    Assert-Throws -Name 'folder outside context rejected' -Contains '基准目录' -MustNotContain $secret -Script {
+        Resolve-WincSftpFolderTarget -ProjectRoot $folderProject -FolderPath (Join-Path $folderProject 'dist')
+    }
+
+    Write-TestConfig $folderProject @"
+{
+  "host": "example.test",
+  "username": "demo",
+  "password": "$secret",
+  "remotePath": "/var/www/site"
+}
+"@
+    $ErrorActionPreference = 'Continue'
+    $folderResolve = & powershell -NoProfile -ExecutionPolicy Bypass -File $upload -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src') -Folder -ResolveOnly 2>&1
+    $folderResolveCode = $LASTEXITCODE
+    $folderResolveText = (($folderResolve | ForEach-Object { "$_" }) -join "`n").Trim()
+    $ErrorActionPreference = $prev
+    Assert-Equal 0 $folderResolveCode 'cli folder resolve exit'
+    Assert-Equal '/var/www/site/src' $folderResolveText 'cli folder resolve only'
+    Assert-True -Condition ($folderResolveText -notlike "*$secret*") 'cli folder resolve hides password'
+
+    $script:uploadedRemotes = New-Object System.Collections.Generic.List[string]
+    $script:pscpCalls = 0
+    $script:mkdirCalls = 0
+    $script:probeCalls = 0
+    $script:liveFetchCalls = 0
+    $script:confirmCalls = 0
+    $script:mkdirBatch = ''
+    $script:WincSftpHostKeyMemoryStore = @{
+        'ssh-ed25519@22:example.test' = $liveKey.PuttyValue
+    }
+    $script:WincSftpHostKeyProbeHandler = {
+        param($HostName, $Port, $Username, $PscpPath)
+        $script:probeCalls++
+        throw 'trusted folder upload should not probe host key'
+    }
+    $script:WincSftpHostKeyLiveFetchHandler = {
+        param($HostName, $Port)
+        $script:liveFetchCalls++
+        throw 'trusted folder upload should not fetch live host key'
+    }
+    $script:WincSftpProcessHandler = {
+        param($FilePath, $ArgumentList, $Password, $TimeoutSeconds, $StandardInput)
+        if ($Password -and ($ArgumentList -join ' ') -like "*$Password*") {
+            throw 'password leaked into command line'
+        }
+        if ($ArgumentList -contains '-b') {
+            $script:mkdirCalls++
+            $batchIndex = [array]::IndexOf($ArgumentList, '-b')
+            $batchPath = $ArgumentList[$batchIndex + 1]
+            $script:mkdirBatch = [System.IO.File]::ReadAllText($batchPath)
+            return [pscustomobject]@{ ExitCode = 0; Output = 'mkdir ok' }
+        }
+        $script:pscpCalls++
+        [void]$script:uploadedRemotes.Add([string]$ArgumentList[-1])
+        return [pscustomobject]@{ ExitCode = 0; Output = 'upload ok' }
+    }
+    $folderUpload = Invoke-WincSftpFolderUpload -ProjectRoot $folderProject -FolderPath (Join-Path $folderProject 'src') -PscpPath $fakePscp -PsftpPath $fakePscp
+    Assert-True -Condition $folderUpload.Ok 'trusted folder upload succeeds'
+    Assert-Equal 2 $folderUpload.FileCount 'folder upload sends nested files'
+    Assert-Equal 2 $script:pscpCalls 'trusted folder upload calls pscp once per file'
+    Assert-Equal 0 $script:probeCalls 'trusted folder upload skips extra fingerprint probe'
+    Assert-Equal 0 $script:liveFetchCalls 'trusted folder upload skips extra live fingerprint fetch'
+    Assert-Equal 0 $script:confirmCalls 'trusted folder upload skips confirmation'
+    $remoteText = ($script:uploadedRemotes -join "`n")
+    Assert-True -Condition ($remoteText -like '*:/var/www/site/src/a.txt*') 'folder upload keeps src/a.txt hierarchy'
+    Assert-True -Condition ($remoteText -like '*:/var/www/site/src/nested/b.txt*') 'folder upload keeps nested hierarchy'
+    Assert-True -Condition ($remoteText -notlike "*$secret*") 'folder upload remote spec hides password'
+    Assert-Equal 1 $script:mkdirCalls 'empty directory is created once'
+    Assert-True -Condition ($script:mkdirBatch -like '*"/var/www/site/src/empty"*') 'empty directory keeps folder hierarchy'
+    Assert-True -Condition ($script:mkdirBatch -notlike "*$secret*") 'mkdir batch hides password'
+
+    $script:pscpCalls = 0
+    $script:uploadedRemotes.Clear()
+    $configUpload = Invoke-WincSftpFolderUpload -ProjectRoot $folderProject -FolderPath $folderProject -PscpPath $fakePscp -PsftpPath $fakePscp
+    Assert-True -Condition $configUpload.Ok 'project folder upload succeeds'
+    $projectRemoteText = ($script:uploadedRemotes -join "`n")
+    Assert-True -Condition ($projectRemoteText -notlike '*sftp.json*') 'folder upload skips sftp.json so password is not sent'
+    Assert-True -Condition ($projectRemoteText -like '*:/var/www/site/readme.txt*') 'project folder upload maps root file to remotePath'
+
+    $script:pscpCalls = 0
+    $script:probeCalls = 0
+    Write-TestConfig $folderProject @"
+{
+  "host": "example.test",
+  "username": "demo",
+  "password": "$secret",
+  "remotePath": "/var/www/site",
+  "uploadOnSave": false
+}
+"@
+    $script:WincSftpProcessHandler = {
+        param($FilePath, $ArgumentList, $Password, $TimeoutSeconds, $StandardInput)
+        $script:pscpCalls++
+        throw 'uploadOnSave false should not start pscp'
+    }
+    $skippedOff = Invoke-WincSftpUploadOnSave -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\a.txt') -PscpPath $fakePscp
+    Assert-True -Condition $skippedOff.Skipped 'uploadOnSave false skips upload'
+    Assert-Equal 0 $script:pscpCalls 'uploadOnSave false does not call pscp'
+    Assert-Equal 0 $script:probeCalls 'uploadOnSave false does not probe fingerprint'
+
+    Write-TestConfig $folderProject @"
+{
+  "host": "example.test",
+  "username": "demo",
+  "password": "$secret",
+  "remotePath": "/var/www/site"
+}
+"@
+    $skippedMissingFlag = Invoke-WincSftpUploadOnSave -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\a.txt') -PscpPath $fakePscp
+    Assert-True -Condition $skippedMissingFlag.Skipped 'missing uploadOnSave skips upload'
+    Assert-Equal 0 $script:pscpCalls 'missing uploadOnSave does not call pscp'
+
+    $ErrorActionPreference = 'Continue'
+    $saveOff = & powershell -NoProfile -ExecutionPolicy Bypass -File $upload -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\a.txt') -OnSave 2>&1
+    $saveOffCode = $LASTEXITCODE
+    $saveOffText = (($saveOff | ForEach-Object { "$_" }) -join "`n").Trim()
+    $ErrorActionPreference = $prev
+    Assert-Equal 0 $saveOffCode 'cli uploadOnSave omitted exits zero'
+    Assert-Equal '' $saveOffText 'cli uploadOnSave omitted stays silent'
+    Assert-True -Condition ($saveOffText -notlike "*$secret*") 'cli uploadOnSave omitted hides password'
+
+    Write-TestConfig $folderProject @"
+{
+  "host": "example.test",
+  "username": "demo",
+  "password": "$secret",
+  "remotePath": "/var/www/site",
+  "uploadOnSave": true
+}
+"@
+    $script:pscpCalls = 0
+    $script:probeCalls = 0
+    $script:uploadedRemotes.Clear()
+    $script:WincSftpProcessHandler = {
+        param($FilePath, $ArgumentList, $Password, $TimeoutSeconds, $StandardInput)
+        if ($Password -and ($ArgumentList -join ' ') -like "*$Password*") {
+            throw 'password leaked into command line'
+        }
+        $script:pscpCalls++
+        [void]$script:uploadedRemotes.Add([string]$ArgumentList[-1])
+        return [pscustomobject]@{ ExitCode = 0; Output = 'upload ok' }
+    }
+    $savedUpload = Invoke-WincSftpUploadOnSave -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\a.txt') -PscpPath $fakePscp -PsftpPath $fakePscp
+    Assert-True -Condition ($savedUpload.Ok -and -not $savedUpload.Skipped) 'uploadOnSave true uploads saved file'
+    Assert-Equal 1 $script:pscpCalls 'uploadOnSave true calls pscp once'
+    Assert-Equal 0 $script:probeCalls 'uploadOnSave true skips extra fingerprint probe when trusted'
+    Assert-True -Condition (($script:uploadedRemotes -join '') -like '*:/var/www/site/src/a.txt') 'uploadOnSave keeps remote relative path'
+
+    $script:pscpCalls = 0
+    $skippedConfig = Invoke-WincSftpUploadOnSave -ProjectRoot $folderProject -FilePath (Join-Path $folderProject '.vscode\sftp.json') -PscpPath $fakePscp
+    Assert-True -Condition $skippedConfig.Skipped 'saving sftp.json does not upload the password file'
+    Assert-Equal 0 $script:pscpCalls 'saving sftp.json does not call pscp'
+
+    Write-TestConfig $folderProject @"
+{
+  "username": "demo",
+  "password": "$secret",
+  "remotePath": "/var/www/site",
+  "uploadOnSave": true
+}
+"@
+    Assert-Throws -Name 'uploadOnSave true missing host fails' -Contains 'host' -MustNotContain $secret -Script {
+        Invoke-WincSftpUploadOnSave -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\a.txt') -PscpPath $fakePscp
+    }
+    $ErrorActionPreference = 'Continue'
+    $saveMissing = & powershell -NoProfile -ExecutionPolicy Bypass -File $upload -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\a.txt') -OnSave 2>&1
+    $saveMissingCode = $LASTEXITCODE
+    $saveMissingText = (($saveMissing | ForEach-Object { "$_" }) -join "`n")
+    $ErrorActionPreference = $prev
+    Assert-True -Condition ($saveMissingCode -ne 0) 'cli uploadOnSave incomplete exits nonzero'
+    Assert-True -Condition ($saveMissingText -like '*host*') 'cli uploadOnSave incomplete prints missing field'
+    Assert-True -Condition ($saveMissingText -notlike "*$secret*") 'cli uploadOnSave incomplete hides password'
+
+    $missingSave = Join-Path ([System.IO.Path]::GetTempPath()) ('winc-sftp-nosave-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $missingSave | Out-Null
+    [void]$projects.Add($missingSave)
+    New-Item -ItemType Directory -Path (Join-Path $missingSave 'src') | Out-Null
+    Set-Content -LiteralPath (Join-Path $missingSave 'src\a.txt') -Value 'x' -Encoding ASCII
+    $skippedNoConfig = Invoke-WincSftpUploadOnSave -ProjectRoot $missingSave -FilePath (Join-Path $missingSave 'src\a.txt') -PscpPath $fakePscp
+    Assert-True -Condition $skippedNoConfig.Skipped 'missing sftp.json cannot enable uploadOnSave'
+
+    Write-TestConfig $folderProject '{ bad'
+    $ErrorActionPreference = 'Continue'
+    $saveBad = & powershell -NoProfile -ExecutionPolicy Bypass -File $upload -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\a.txt') -OnSave 2>&1
+    $saveBadCode = $LASTEXITCODE
+    $saveBadText = (($saveBad | ForEach-Object { "$_" }) -join "`n")
+    Write-TestConfig $folderProject @"
+{
+  "host": "example.test",
+  "username": "demo",
+  "password": "$secret",
+  "remotePath": "/var/www/site"
+}
+"@
+    $folderMissing = & powershell -NoProfile -ExecutionPolicy Bypass -File $upload -ProjectRoot $folderProject -FilePath (Join-Path $folderProject 'src\missing-dir') -Folder 2>&1
+    $folderMissingCode = $LASTEXITCODE
+    $folderMissingText = (($folderMissing | ForEach-Object { "$_" }) -join "`n")
+    $ErrorActionPreference = $prev
+    Assert-True -Condition ($saveBadCode -ne 0) 'cli uploadOnSave invalid json exits nonzero'
+    Assert-True -Condition ($saveBadText -like '*合法 JSON*') 'cli uploadOnSave invalid json prints reason'
+    Assert-True -Condition ($saveBadText -notlike "*$secret*") 'cli uploadOnSave invalid json hides password'
+    Assert-True -Condition ($folderMissingCode -ne 0) 'cli folder upload failure exits nonzero'
+    Assert-True -Condition ($folderMissingText -like '*文件夹不存在*') 'cli folder upload failure prints reason'
+    Assert-True -Condition ($folderMissingText -notlike "*$secret*") 'cli folder upload failure hides password'
+
     $script:WincSftpProcessHandler = $null
     $sleepHost = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
     Assert-Throws -Name 'hung upload process times out with reason' -Contains '连接服务器超时' -Script {

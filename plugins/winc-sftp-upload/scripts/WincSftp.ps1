@@ -1,4 +1,4 @@
-﻿# Winc SFTP 第一期：读取配置、计算远程路径、调用 pscp 上传。
+﻿# Winc SFTP：读取配置、计算远程路径、调用 pscp 上传。
 # 提示和日志不得包含密码。
 
 Set-StrictMode -Version Latest
@@ -95,12 +95,17 @@ function Join-WincSftpRemotePath {
 function Get-WincSftpRelativeUnixPath {
     param(
         [string]$FilePath,
-        [string]$BaseDir
+        [string]$BaseDir,
+        [switch]$AllowSame,
+        [string]$OutsideMessage = '文件不在配置的本地基准目录内，已拒绝上传。'
     )
-    $fileFull = Get-WincSftpFullPath $FilePath
+    $fileFull = (Get-WincSftpFullPath $FilePath).TrimEnd('\', '/')
     $baseFull = (Get-WincSftpFullPath $BaseDir).TrimEnd('\', '/')
+    if ($AllowSame -and $fileFull.Equals($baseFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return ''
+    }
     if (-not (Test-WincSftpSameOrInside -Child $fileFull -Parent $baseFull)) {
-        throw '文件不在配置的本地基准目录内，已拒绝上传。'
+        throw $OutsideMessage
     }
     $prefix = $baseFull + [System.IO.Path]::DirectorySeparatorChar
     $relative = $fileFull.Substring($prefix.Length)
@@ -253,7 +258,7 @@ function Resolve-WincSftpUploadTarget {
         throw '要上传的文件不存在。'
     }
     if (Test-Path -LiteralPath $fileFull -PathType Container) {
-        throw '第一期只上传单个文件，不能上传文件夹。'
+        throw '这个命令只上传单个文件，不能上传文件夹。'
     }
 
     $base = Resolve-WincSftpLocalBase -Config $config
@@ -689,5 +694,363 @@ function Invoke-WincSftpUpload {
         throw ($reason + [Environment]::NewLine + $detail)
     } finally {
         Remove-WincSftpPasswordFile -Path $passwordFile
+    }
+}
+
+function Read-WincSftpUploadOnSave {
+    param([string]$ProjectRoot)
+
+    $root = Get-WincSftpFullPath $ProjectRoot
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+        throw '项目根目录不存在。'
+    }
+
+    $configPath = Join-Path $root '.vscode\sftp.json'
+    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+        return [pscustomobject]@{
+            Present    = $false
+            Enabled    = $false
+            ConfigPath = $configPath
+            ProjectRoot = $root
+        }
+    }
+
+    $raw = Get-WincSftpText $configPath
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        throw '.vscode/sftp.json 是空文件，不是合法 JSON。'
+    }
+
+    $trimmed = $raw.TrimStart()
+    if ($trimmed.StartsWith('[')) {
+        return [pscustomobject]@{
+            Present    = $true
+            Enabled    = $false
+            ConfigPath = $configPath
+            ProjectRoot = $root
+        }
+    }
+
+    try {
+        $parsed = $raw | ConvertFrom-Json
+    } catch {
+        throw '.vscode/sftp.json 不是合法 JSON。'
+    }
+
+    if ($parsed -is [System.Array] -or $parsed -isnot [System.Management.Automation.PSCustomObject]) {
+        return [pscustomobject]@{
+            Present    = $true
+            Enabled    = $false
+            ConfigPath = $configPath
+            ProjectRoot = $root
+        }
+    }
+
+    $enabled = $false
+    if (Test-WincSftpHasProperty $parsed 'uploadOnSave') {
+        $flag = Get-WincSftpProperty $parsed 'uploadOnSave'
+        if ($flag -is [bool]) {
+            $enabled = [bool]$flag
+        }
+    }
+
+    return [pscustomobject]@{
+        Present    = $true
+        Enabled    = $enabled
+        ConfigPath = $configPath
+        ProjectRoot = $root
+    }
+}
+
+function Test-WincSftpSamePath {
+    param(
+        [string]$Left,
+        [string]$Right
+    )
+    if ([string]::IsNullOrWhiteSpace($Left) -or [string]::IsNullOrWhiteSpace($Right)) {
+        return $false
+    }
+    $leftFull = (Get-WincSftpFullPath $Left).TrimEnd('\', '/')
+    $rightFull = (Get-WincSftpFullPath $Right).TrimEnd('\', '/')
+    return $leftFull.Equals($rightFull, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Resolve-WincSftpFolderTarget {
+    param(
+        [string]$ProjectRoot,
+        [string]$FolderPath
+    )
+
+    if ([string]::IsNullOrWhiteSpace($FolderPath)) {
+        throw '没有指定要上传的文件夹。'
+    }
+
+    $config = Read-WincSftpConfig -ProjectRoot $ProjectRoot
+    $folderFull = Get-WincSftpFullPath $FolderPath
+    if (-not (Test-Path -LiteralPath $folderFull)) {
+        throw '要上传的文件夹不存在。'
+    }
+    if (-not (Test-Path -LiteralPath $folderFull -PathType Container)) {
+        throw '这个命令只上传文件夹，不能上传文件。'
+    }
+
+    $base = Resolve-WincSftpLocalBase -Config $config
+    $relative = Get-WincSftpRelativeUnixPath -FilePath $folderFull -BaseDir $base -AllowSame -OutsideMessage '文件夹不在配置的本地基准目录内，已拒绝上传。'
+    $remote = Join-WincSftpRemotePath -RemotePath $config.RemotePath -RelativePath $relative
+
+    return [pscustomobject]@{
+        Config     = $config
+        LocalFolder = $folderFull
+        LocalBase  = $base
+        Relative   = $relative
+        RemotePath = $remote
+    }
+}
+
+function Test-WincSftpReparsePoint {
+    param([string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force
+    return [bool]($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
+}
+
+function Get-WincSftpFolderEntries {
+    param(
+        [string]$FolderPath,
+        [string]$ConfigPath
+    )
+
+    $files = New-Object System.Collections.Generic.List[string]
+    $dirs = New-Object System.Collections.Generic.List[string]
+    $pending = New-Object System.Collections.Generic.Stack[string]
+    $root = Get-WincSftpFullPath $FolderPath
+    [void]$dirs.Add($root)
+    $pending.Push($root)
+
+    while ($pending.Count -gt 0) {
+        $current = $pending.Pop()
+        foreach ($child in [System.IO.Directory]::EnumerateFileSystemEntries($current)) {
+            if (Test-WincSftpReparsePoint $child) {
+                continue
+            }
+            if (Test-Path -LiteralPath $child -PathType Container) {
+                $full = Get-WincSftpFullPath $child
+                [void]$dirs.Add($full)
+                $pending.Push($full)
+                continue
+            }
+            if (Test-WincSftpSamePath -Left $child -Right $ConfigPath) {
+                continue
+            }
+            [void]$files.Add((Get-WincSftpFullPath $child))
+        }
+    }
+
+    return [pscustomobject]@{
+        Files = @($files)
+        Dirs  = @($dirs)
+    }
+}
+
+function New-WincSftpRemoteDirectoryList {
+    param(
+        $Config,
+        [string[]]$RemoteDirs,
+        [string]$PsftpPath,
+        [string]$PasswordFile
+    )
+
+    $unique = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($dir in @($RemoteDirs)) {
+        foreach ($ancestor in @(Get-WincSftpRemoteAncestors -RemoteDir $dir)) {
+            $key = $ancestor.ToLowerInvariant()
+            if ($seen.ContainsKey($key)) { continue }
+            $seen[$key] = $true
+            [void]$unique.Add($ancestor)
+        }
+    }
+    if ($unique.Count -eq 0) {
+        return [pscustomobject]@{ Ok = $true; HostKeyFailure = $false; HostKeyMismatch = $false; Output = '' }
+    }
+
+    $batch = Join-Path ([System.IO.Path]::GetTempPath()) ('winc-sftp-mkdir-' + [guid]::NewGuid().ToString('N') + '.txt')
+    try {
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($dir in $unique) {
+            if ($dir -match '["\r\n]') {
+                return [pscustomobject]@{ Ok = $false; HostKeyFailure = $false; HostKeyMismatch = $false; Output = '远程目录路径含有不支持的字符。' }
+            }
+            [void]$lines.Add(('mkdir "' + $dir + '"'))
+        }
+        [void]$lines.Add('bye')
+        $utf8 = New-Object System.Text.UTF8Encoding $false
+        [System.IO.File]::WriteAllLines($batch, $lines.ToArray(), $utf8)
+
+        $hostTarget = Format-WincSftpHostTarget -Username $Config.Username -HostName $Config.Host
+        $args = @(
+            '-batch',
+            '-be',
+            '-P', [string]$Config.Port,
+            '-pwfile', $PasswordFile,
+            '-b', $batch,
+            $hostTarget
+        )
+        $result = Invoke-WincSftpProcess -FilePath $PsftpPath -ArgumentList $args -Password $Config.Password -TimeoutSeconds $script:WincSftpUploadTimeoutSeconds
+        if (Test-WincSftpHostKeyMismatch $result.Output) {
+            return [pscustomobject]@{
+                Ok = $false
+                HostKeyFailure = $true
+                HostKeyMismatch = $true
+                Output = $result.Output
+            }
+        }
+        if (Test-WincSftpHostKeyFailure $result.Output) {
+            return [pscustomobject]@{
+                Ok = $false
+                HostKeyFailure = $true
+                HostKeyMismatch = $false
+                Output = '主机指纹尚未被 PuTTY 信任，已取消上传。'
+            }
+        }
+        return [pscustomobject]@{ Ok = $true; HostKeyFailure = $false; HostKeyMismatch = $false; Output = $result.Output }
+    } finally {
+        Remove-Item -LiteralPath $batch -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-WincSftpFolderUpload {
+    param(
+        [string]$ProjectRoot,
+        [string]$FolderPath,
+        [string]$PscpPath,
+        [string]$PsftpPath
+    )
+
+    $folder = Resolve-WincSftpFolderTarget -ProjectRoot $ProjectRoot -FolderPath $FolderPath
+    $entries = Get-WincSftpFolderEntries -FolderPath $folder.LocalFolder -ConfigPath $folder.Config.ConfigPath
+
+    if ([string]::IsNullOrWhiteSpace($PscpPath)) {
+        $PscpPath = Find-WincSftpPscp
+    }
+    if ([string]::IsNullOrWhiteSpace($PscpPath) -or -not (Test-Path -LiteralPath $PscpPath -PathType Leaf)) {
+        throw '找不到 pscp.exe。请安装 PuTTY，或确认存在 C:\Program Files\PuTTY\pscp.exe。'
+    }
+
+    $emptyDirs = New-Object System.Collections.Generic.List[string]
+    foreach ($dir in @($entries.Dirs)) {
+        $hasFile = $false
+        foreach ($file in @($entries.Files)) {
+            if (Test-WincSftpSameOrInside -Child $file -Parent $dir -AllowSame) {
+                $hasFile = $true
+                break
+            }
+        }
+        if (-not $hasFile) {
+            $relative = Get-WincSftpRelativeUnixPath -FilePath $dir -BaseDir $folder.LocalBase -AllowSame -OutsideMessage '文件夹不在配置的本地基准目录内，已拒绝上传。'
+            [void]$emptyDirs.Add((Join-WincSftpRemotePath -RemotePath $folder.Config.RemotePath -RelativePath $relative))
+        }
+    }
+
+    $uploaded = 0
+    foreach ($file in @($entries.Files)) {
+        try {
+            $null = Invoke-WincSftpUpload -ProjectRoot $ProjectRoot -FilePath $file -PscpPath $PscpPath -PsftpPath $PsftpPath
+            $uploaded++
+        } catch {
+            $relative = Get-WincSftpRelativeUnixPath -FilePath $file -BaseDir $folder.LocalBase -AllowSame
+            $reason = $_.Exception.Message
+            if ([string]::IsNullOrWhiteSpace($reason)) {
+                $reason = '上传失败。'
+            }
+            throw ('文件夹上传失败：' + $relative + [Environment]::NewLine + $reason)
+        }
+    }
+
+    if ($emptyDirs.Count -gt 0) {
+        if ([string]::IsNullOrWhiteSpace($PsftpPath)) {
+            $PsftpPath = Find-WincSftpPsftp -PscpPath $PscpPath
+        }
+        if ([string]::IsNullOrWhiteSpace($PsftpPath) -or -not (Test-Path -LiteralPath $PsftpPath -PathType Leaf)) {
+            throw '文件夹里有空目录，并且找不到 psftp.exe，无法创建远程目录。'
+        }
+
+        $passwordFile = $null
+        try {
+            $trust = Assert-WincSftpHostKeyTrusted -HostName $folder.Config.Host -Port $folder.Config.Port -Username $folder.Config.Username -PscpPath $PscpPath
+            $passwordFile = New-WincSftpPasswordFile -Password $folder.Config.Password
+            $mkdir = New-WincSftpRemoteDirectoryList -Config $folder.Config -RemoteDirs @($emptyDirs) -PsftpPath $PsftpPath -PasswordFile $passwordFile
+            if ($mkdir.HostKeyFailure) {
+                $mkdirMismatch = $false
+                if ($mkdir.PSObject.Properties['HostKeyMismatch']) {
+                    $mkdirMismatch = [bool]$mkdir.HostKeyMismatch
+                }
+                if ($mkdirMismatch -or -not $mkdir.Ok) {
+                    $trust = Assert-WincSftpHostKeyTrusted -HostName $folder.Config.Host -Port $folder.Config.Port -Username $folder.Config.Username -PscpPath $PscpPath -VerifyLive
+                    $mkdir = New-WincSftpRemoteDirectoryList -Config $folder.Config -RemoteDirs @($emptyDirs) -PsftpPath $PsftpPath -PasswordFile $passwordFile
+                }
+            }
+            if ($mkdir.HostKeyFailure -or -not $mkdir.Ok) {
+                $mkdirMismatch = $false
+                if ($mkdir.PSObject.Properties['HostKeyMismatch']) {
+                    $mkdirMismatch = [bool]$mkdir.HostKeyMismatch
+                }
+                if ($mkdirMismatch) {
+                    throw '主机指纹仍与已保存记录不一致，已取消上传。'
+                }
+                if ([string]::IsNullOrWhiteSpace([string]$mkdir.Output)) {
+                    throw '创建远程空目录失败。'
+                }
+                throw $mkdir.Output
+            }
+        } finally {
+            Remove-WincSftpPasswordFile -Path $passwordFile
+        }
+    }
+
+    $label = $folder.Relative
+    if ([string]::IsNullOrWhiteSpace($label)) {
+        $label = '.'
+    }
+    return [pscustomobject]@{
+        Ok         = $true
+        Message    = ('上传成功：' + $label + ' -> ' + $folder.RemotePath + '（' + $uploaded + ' 个文件）')
+        RemotePath = $folder.RemotePath
+        FileCount  = $uploaded
+    }
+}
+
+function Invoke-WincSftpUploadOnSave {
+    param(
+        [string]$ProjectRoot,
+        [string]$FilePath,
+        [string]$PscpPath,
+        [string]$PsftpPath
+    )
+
+    $state = Read-WincSftpUploadOnSave -ProjectRoot $ProjectRoot
+    if (-not $state.Enabled) {
+        return [pscustomobject]@{
+            Ok      = $true
+            Skipped = $true
+            Message = ''
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($FilePath)) {
+        throw '没有指定要上传的文件。'
+    }
+    if (Test-WincSftpSamePath -Left $FilePath -Right $state.ConfigPath) {
+        return [pscustomobject]@{
+            Ok      = $true
+            Skipped = $true
+            Message = ''
+        }
+    }
+
+    $result = Invoke-WincSftpUpload -ProjectRoot $ProjectRoot -FilePath $FilePath -PscpPath $PscpPath -PsftpPath $PsftpPath
+    return [pscustomobject]@{
+        Ok         = [bool]$result.Ok
+        Skipped    = $false
+        Message    = [string]$result.Message
+        RemotePath = [string]$result.RemotePath
     }
 }

@@ -5,7 +5,7 @@
   "id": "winc-sftp.upload",
   "name": "%plugin.name%",
   "description": "%plugin.description%",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "winc": ">=0.3.978",
   "license": "MIT",
   "platforms": ["windows"],
@@ -44,6 +44,55 @@
         "save": "file",
         "output": "notify",
         "platforms": ["windows"]
+      },
+      {
+        "id": "upload-folder",
+        "title": "%command.uploadFolder%",
+        "shell": false,
+        "command": "powershell",
+        "args": [
+          "-NoProfile",
+          "-STA",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          "${plugin:dir}/scripts/upload.ps1",
+          "-ProjectRoot",
+          "${project:root}",
+          "-FilePath",
+          "${file:path}",
+          "-Folder"
+        ],
+        "cwd": "${project:root}",
+        "in": "background",
+        "save": "all",
+        "output": "notify",
+        "platforms": ["windows"]
+      },
+      {
+        "id": "upload-on-save",
+        "title": "%command.uploadOnSave%",
+        "shell": false,
+        "command": "powershell",
+        "args": [
+          "-NoProfile",
+          "-STA",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-File",
+          "${plugin:dir}/scripts/upload.ps1",
+          "-ProjectRoot",
+          "${project:root}",
+          "-FilePath",
+          "${file:path}",
+          "-OnSave"
+        ],
+        "cwd": "${project:root}",
+        "in": "background",
+        "save": "none",
+        "output": "notify",
+        "runOnSave": { "projectFiles": [".vscode/sftp.json"] },
+        "platforms": ["windows"]
       }
     ],
     "menus": [
@@ -51,6 +100,12 @@
         "command": "upload-file",
         "where": ["file", "editor"],
         "title": "%menu.uploadFile%",
+        "icon": "winc:upload"
+      },
+      {
+        "command": "upload-folder",
+        "where": ["folder"],
+        "title": "%menu.uploadFolder%",
         "icon": "winc:upload"
       }
     ]
